@@ -10,7 +10,6 @@ import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
-import android.text.InputType;
 import android.webkit.CookieManager;
 import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
@@ -32,16 +31,18 @@ public class MainActivity extends Activity {
         root.setBackgroundColor(Color.rgb(14, 17, 22));
         root.setFitsSystemWindows(true);
 
-        LinearLayout bar = new LinearLayout(this);
-        bar.addView(button("Setup", this::setup), new LinearLayout.LayoutParams(0, -2, 1));
-        bar.addView(button("Wi-Fi access", this::wifi), new LinearLayout.LayoutParams(0, -2, 1));
-        root.addView(bar);
-
         web = new WebView(this);
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
         s.setDomStorageEnabled(true);
         s.setAllowFileAccess(false);
+        web.addJavascriptInterface(new Object() {
+            @android.webkit.JavascriptInterface public void menu() {
+                runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
+                        .setItems(new String[]{"Setup", "Wi-Fi access"}, (d, i) -> { if (i == 0) setup(); else wifi(); })
+                        .show());
+            }
+        }, "Native");
         web.setWebViewClient(new WebViewClient());
         web.setWebChromeClient(new WebChromeClient());   // shows confirm() and prompt()
         web.setBackgroundColor(Color.rgb(14, 17, 22));
@@ -80,14 +81,6 @@ public class MainActivity extends Activity {
         web.loadUrl(url);
     }
 
-    private Button button(String text, Runnable run) {
-        Button b = new Button(this);
-        b.setText(text);
-        b.setAllCaps(false);
-        b.setOnClickListener(v -> run.run());
-        return b;
-    }
-
     private void setup() {
         boolean granted = checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED;
         new AlertDialog.Builder(this)
@@ -124,32 +117,17 @@ public class MainActivity extends Activity {
     }
 
     private void wifi() {
-        String current = App.it.prefs().getString("password", null);
-        EditText input = new EditText(this);
-        input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        input.setHint(current == null ? "Password, 6 or more characters" : "New password (optional)");
-        AlertDialog.Builder d = new AlertDialog.Builder(this)
-                .setTitle("Wi-Fi access: " + (current == null ? "off" : "on"))
-                .setMessage("Lets your PC open http://" + address() + ":" + App.PORT + "/\n"
-                        + "Only use it on your own Wi-Fi: the connection is not encrypted.")
-                .setView(input)
-                .setPositiveButton(current == null ? "Turn on" : "Change password", (x, w) -> {
-                    String p = input.getText().toString();
-                    if (p.length() < 6) {
-                        Toast.makeText(this, "Use 6 or more characters", Toast.LENGTH_LONG).show();
-                        return;
-                    }
-                    save(p);
+        boolean on = App.it.prefs().getBoolean("wifi", false);
+        new AlertDialog.Builder(this)
+                .setTitle("Wi-Fi access: " + (on ? "on" : "off"))
+                .setMessage("PC address: http://" + address() + ":" + App.PORT + "/\n"
+                        + "No password: anyone on this Wi-Fi can control the phone while it's on.")
+                .setPositiveButton(on ? "Turn off" : "Turn on", (d, w) -> {
+                    App.it.prefs().edit().putBoolean("wifi", !on).apply();
+                    App.it.startWeb();
+                    load();
                 })
-                .setNegativeButton("Close", null);
-        if (current != null) d.setNeutralButton("Turn off", (x, w) -> save(null));
-        d.show();
-    }
-
-    private void save(String password) {
-        // A new token signs out everyone who used the old password.
-        App.it.prefs().edit().putString("password", password).remove("token").apply();
-        App.it.startWeb();
-        load();
+                .setNegativeButton("Close", null)
+                .show();
     }
 }

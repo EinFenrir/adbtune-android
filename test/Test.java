@@ -48,8 +48,6 @@ public class Test {
         String base = "http://127.0.0.1:18765";
         var s = HttpResponse.BodyHandlers.ofString();
         check(c.send(HttpRequest.newBuilder(URI.create(base + "/api/ram")).build(), s).statusCode() == 403, "no cookie refused");
-        var login = c.send(HttpRequest.newBuilder(URI.create(base + "/login")).POST(HttpRequest.BodyPublishers.ofString("p=secret1")).build(), s);
-        check(login.statusCode() == 303 && login.headers().firstValue("set-cookie").orElse("").startsWith("k=tok"), "login");
         var ram = c.send(HttpRequest.newBuilder(URI.create(base + "/api/ram")).header("Cookie", "k=tok").build(), s);
         check(ram.body().contains("\"available\":900"), "ram over http");
         var act = c.send(HttpRequest.newBuilder(URI.create(base + "/api/act")).header("Cookie", "k=tok").POST(HttpRequest.BodyPublishers.ofString("{\"action\":\"screen_anim\",\"value\":\"0.5\"}")).build(), s);

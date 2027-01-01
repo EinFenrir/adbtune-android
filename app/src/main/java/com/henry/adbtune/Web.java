@@ -14,11 +14,6 @@ import java.util.regex.Pattern;
 /** The small web server behind the page. Every request needs the secret cookie. */
 public class Web {
     private static final Pattern BAD = Pattern.compile("^(Error|Failure)|Exception|Unknown command", Pattern.MULTILINE);
-    private static final String LOGIN = "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
-            + "<title>adbtune</title><body style='font:16px system-ui;background:#0e1116;color:#e9edf3;padding:24px'>"
-            + "<form method=post action=/login><p>Password</p><input type=password name=p autofocus> "
-            + "<button>Open</button></form>";
-
     private final Core core;
     private final String page, token, password;
     private final ServerSocket server;
@@ -100,24 +95,14 @@ public class Web {
             new DataInputStream(in).readFully(body);
             String text = new String(body, StandardCharsets.UTF_8);
 
-            if (method.equals("POST") && target.equals("/login") && password != null) {
-                String given = text.startsWith("p=") ? URLDecoder.decode(text.substring(2), "UTF-8") : "";
-                synchronized (this) {   // one guess at a time, slow when wrong
-                    if (!same(given, password)) {
-                        Thread.sleep(1500);
-                        send(out, 401, "text/html", LOGIN + "<p>Wrong password.</p>", "");
-                        return;
-                    }
-                }
-                send(out, 303, "text/html", "", "Location: /\r\nSet-Cookie: k=" + token
-                        + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000\r\n");
-                return;
-            }
             boolean allowed = false;
             for (String c : headers.getOrDefault("cookie", "").split(";"))
                 if (same(c.trim(), "k=" + token)) allowed = true;
             if (!allowed) {
-                if (password != null && target.equals("/")) send(out, 200, "text/html", LOGIN, "");
+                // No password: a browser on the Wi-Fi gets the cookie. IP addresses only, to block DNS rebinding.
+                if (password != null && target.equals("/") && headers.getOrDefault("host", "").matches("[0-9.]+(:\\d+)?"))
+                    send(out, 303, "text/html", "", "Location: /\r\nSet-Cookie: k=" + token
+                            + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000\r\n");
                 else send(out, 403, "text/plain", "Not allowed", "");
                 return;
             }
@@ -132,6 +117,10 @@ public class Web {
                 else if (method.equals("GET") && target.equals("/api/apps")) reply.put("apps", core.listApps());
                 else if (method.equals("GET") && target.startsWith("/api/game?pkg="))
                     reply = core.gameInfo(URLDecoder.decode(target.substring("/api/game?pkg=".length()), "UTF-8"));
+                else if (method.equals("GET") && target.equals("/api/mem")) {
+                    int[] m = core.memory();
+                    reply.put("available", m[0]).put("total", m[1]);
+                }
                 else if (method.equals("GET") && target.equals("/api/ram")) reply = core.ramState();
                 else if (method.equals("POST") && target.equals("/api/act")) {
                     Core.Result r = core.act(new JSONObject(text));

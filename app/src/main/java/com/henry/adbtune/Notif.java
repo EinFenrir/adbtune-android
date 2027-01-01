@@ -25,16 +25,22 @@ final class Notif {
         return PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
     }
 
+    private static String last;
+
     /** The permanent notification with the button. */
     static void show(Context c, String text) {
+        if (text != null) last = text;   // the last result stays as the title
+        int[] m = App.it.memory();
+        String ram = "Free RAM: " + m[0] + " of " + m[1] + " MB";
+        String[] p = last == null ? new String[]{"adbtune"} : last.split("\\. |\n", 2);
         Notification.Action close = new Notification.Action.Builder(
                 Icon.createWithResource(c, R.drawable.ic_stat), "Close all apps",
                 action(c, Receiver.CLOSE_ALL, PendingIntent.FLAG_IMMUTABLE)).build();
         manager(c).notify(MAIN, new Notification.Builder(c, "main")
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("adbtune")
-                .setContentText(text != null ? text : "Tap to open")
-                .setStyle(new Notification.BigTextStyle().bigText(text != null ? text : "Tap to open"))
+                .setContentTitle(p[0])
+                .setContentText(ram)
+                .setStyle(new Notification.BigTextStyle().bigText(p.length > 1 ? ram + "\n" + p[1] : ram))
                 .setContentIntent(open(c))
                 .setDeleteIntent(action(c, Receiver.REPOST, PendingIntent.FLAG_IMMUTABLE))
                 .setOngoing(true)

@@ -134,19 +134,31 @@ button.icon:hover{background:var(--card2);border-color:var(--line2);color:var(--
   .big{font-size:26px}
   .pill{font-size:12px;padding:3px 8px}
 }
+input[type=checkbox]{appearance:none;width:16px;height:16px;border:1.5px solid var(--muted);border-radius:4px;background:none;display:inline-grid;place-content:center;margin:0;flex:none}
+input[type=checkbox]:checked{background:var(--text);border-color:var(--text)}
+input[type=checkbox]:checked::after{content:"";width:4px;height:8px;border:solid var(--bg);border-width:0 2px 2px 0;transform:translateY(-1px) rotate(45deg)}
+select{appearance:none;padding-right:32px!important;background:var(--card2) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8'%3E%3Cpath d='M1 1l5 5 5-5' fill='none' stroke='%2393a0b4' stroke-width='2'/%3E%3C/svg%3E") no-repeat right 11px center!important}
+.wrap .dot.ok{background:#d5d9e0;box-shadow:none}.wrap .dot.bad{background:#555d69;box-shadow:none}
+button.icon{display:inline-flex;align-items:center;gap:6px}
+.pick{display:flex;align-items:center;gap:12px;margin-top:6px}.pick select{flex:1}.pick .check{margin:0}
+.adv{margin-top:16px}.adv summary{font-size:13px;font-weight:400;color:var(--muted)}
+details.adv>summary::before{content:"▸\FE0E";border:0;background:none}details.adv[open]>summary::before{content:"▾\FE0E"}
+.grip{display:none;touch-action:none;padding:4px;cursor:grab;color:var(--muted)}
+.editing .grip{display:inline-flex}.editing summary .pill{display:none}.editing summary h2{margin-right:auto}
+.badge.act{background:var(--line);color:var(--text);margin-left:6px}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <header><h1>adbtune</h1><span class="dot" id="dot" title="Connection status"></span><span class="muted small" id="status">Connecting…</span></header>
+  <header><button class="icon" id="menuBtn" aria-label="Menu" hidden><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg></button><h1>adbtune</h1><span class="dot" id="dot" title="Connection status"></span><span class="muted small" id="status">Connecting…</span><button class="icon" id="editBtn" style="margin-left:auto" aria-label="Arrange sections"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg></button></header>
 
   <details class="card collapsible" id="resCard" open>
-    <summary><h2>Resolution</h2><span class="pill" id="currentPill">Reading…</span></summary>
+    <summary><h2>Screen Resolution</h2><span class="pill" id="currentPill">Reading…</span></summary>
     <div class="cardBody">
       <div class="muted small" id="physical"></div>
 
       <div class="label">Aspect ratio</div>
-      <div class="chips" id="ratios"></div>
+      <div class="pick"><select id="ratios" aria-label="Aspect ratio"></select><label class="check"><input type="checkbox" id="hz">Horizontal</label></div>
 
       <div class="preview">
         <div class="big" id="big">—</div>
@@ -155,8 +167,11 @@ button.icon:hover{background:var(--card2);border-color:var(--line2);color:var(--
       <input type="range" id="slider" min="320" step="2" aria-label="Resolution">
       <div class="rangeEnds"><span id="rangeMin">320p</span><span id="rangeMax"></span></div>
 
-      <div class="label" style="margin-top:4px">Quick sizes</div>
-      <div class="chips" id="presets"></div>
+      <div class="label">Resolution presets</div>
+      <div class="pick"><select id="presets" aria-label="Resolution presets"></select></div>
+      <div class="label">Profiles</div>
+      <div class="chips" id="profiles"></div>
+      <button class="icon" id="saveProfile"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 3h12l4 4v14H3V3zM7 3v6h9V3M7 21v-7h10v7"/></svg>Save current screen</button>
 
       <div class="actions" id="idle">
         <button class="primary" id="applyBtn">Apply</button>
@@ -171,12 +186,8 @@ button.icon:hover{background:var(--card2);border-color:var(--line2);color:var(--
           <button class="danger" id="undoBtn">Undo</button>
         </div>
       </div>
-    </div>
-  </details>
-
-  <section class="card">
-    <details>
-      <summary>Other screen settings</summary>
+      <details class="adv">
+      <summary>Advanced settings</summary>
       <div class="setting">
         <div><div>Density override</div><div class="muted small">120–640 DPI. Changes the UI scale.</div></div>
         <div class="inline"><input id="dpi" type="number" min="120" max="640" inputmode="numeric" placeholder="e.g. 240" aria-label="Density"><button id="dpiBtn">Set</button></div>
@@ -186,13 +197,16 @@ button.icon:hover{background:var(--card2);border-color:var(--line2);color:var(--
         <div class="inline"><select id="anim" aria-label="Animation speed"><option value="0">Off (0)</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select><button id="animBtn">Set</button></div>
       </div>
     </details>
-  </section>
+    </div>
+  </details>
+
 
   <details class="card collapsible" id="appsCard" open>
     <summary><h2>Apps</h2><span class="pill" id="appCount"></span></summary>
     <div class="cardBody">
       <input id="q" type="search" placeholder="Search apps" autocomplete="off" aria-label="Search apps">
-      <label class="check"><input type="checkbox" id="sys"> Show system apps</label>
+      <div class="row between"><label class="check"><input type="checkbox" id="sys">Show system apps</label><button class="icon" id="sortBtn"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16M3 16l4 4 4-4M17 20V4M13 8l4-4 4 4"/></svg><span id="sortName" class="small">A–Z</span></button></div>
+      <div class="small muted" id="remember" style="text-align:right;margin-bottom:8px" hidden>Remember sort order? <button id="rememberYes" style="padding:2px 10px">Yes</button></div>
       <div id="appList" class="appList"><div class="muted empty">Loading apps…</div></div>
     </div>
   </details>
@@ -209,6 +223,7 @@ button.icon:hover{background:var(--card2);border-color:var(--line2);color:var(--
       <div class="bar"><div id="ramFill"></div></div>
       <div class="muted small" id="battLine" style="margin-top:8px"></div>
 
+      <div class="msg" id="ramResult" hidden></div>
       <div class="label">Running apps <span id="ramCount" class="muted" style="text-transform:none;letter-spacing:0"></span></div>
       <div class="muted small" style="margin:-4px 0 8px">Open in the background. Keyboard, launcher, the app on screen and kept apps are left alone.</div>
       <div id="ramList" class="appList ramList"><div class="muted empty">Reading running apps…</div></div>
@@ -271,11 +286,12 @@ button.icon:hover{background:var(--card2);border-color:var(--line2);color:var(--
 <script>
 const $ = id => document.getElementById(id);
 const RATIOS = [
-  ['Screen', 0], ['16:9', 16 / 9], ['18:9', 2], ['19.5:9', 13 / 6], ['20:9', 20 / 9],
+  ['Default', 0], ['16:9', 16 / 9], ['18:9', 2], ['19.5:9', 13 / 6], ['20:9', 20 / 9],
   ['21:9', 7 / 3], ['16:10', 16 / 10], ['3:2', 3 / 2], ['4:3', 4 / 3], ['5:4', 5 / 4]
 ];
 const UNDO_SECONDS = 15;
-let state = null, ratio = 0, ratioName = 'Screen';
+let state = null, ratio = 0, ratioName = 'Default', hz = false, editing = false;
+let sort = localStorage.getItem('adbtune.sort') || 'name';
 let busy = false, refreshing = false, apps = [], current = null, toastTimer = 0;
 let perfLoading = false, dlgBusy = false, appReq = 0;
 let ram = null, ramSelected = new Set(), ramBusy = false, ramLoaded = false;
@@ -286,7 +302,7 @@ for (const id of ['resCard', 'appsCard', 'ramCard']) {
     if (saved !== null) el.open = saved === '1';
   } catch (e) {}
   el.addEventListener('toggle', () => {
-    try { localStorage.setItem('adbtune.' + id + '.open', el.open ? '1' : '0'); } catch (e) {}
+    if (!editing) try { localStorage.setItem('adbtune.' + id + '.open', el.open ? '1' : '0'); } catch (e) {}
   });
 }
 $('ramCard').addEventListener('toggle', () => {
@@ -316,7 +332,8 @@ function screenRatio() {
 }
 function maxShort() {
   const { sp, lp } = dims();
-  const limit = Math.min(sp, Math.floor(lp / screenRatio() / 2 + 1e-9) * 2);
+  let limit = Math.min(sp, Math.floor(lp / screenRatio() / 2 + 1e-9) * 2);
+  if (hz) limit = Math.min(limit, Math.floor(sp / screenRatio() + 1e-9) * 2);
   return Math.max(320, limit);
 }
 function calc(short) {
@@ -324,14 +341,14 @@ function calc(short) {
   const r = screenRatio();
   const long = Math.floor(short * r / 2 + 0.5) * 2;
   const dpi = Math.floor(state.dpi * short / sp + 0.5);
-  const portrait = state.w < state.h;
+  const portrait = !hz && state.w < state.h;
   return { w: portrait ? short : long, h: portrait ? long : short, dpi: dpi };
 }
 function ratioText() {
-  if (ratioName !== 'Screen') return ratioName;
+  if (ratioName !== 'Default') return flip(ratioName);
   const { sp, lp } = dims();
   const g = gcd(lp, sp) || 1;
-  return (lp / g) + ':' + (sp / g);
+  return flip((lp / g) + ':' + (sp / g));
 }
 function preview() {
   if (!state) return;
@@ -339,7 +356,7 @@ function preview() {
   const c = calc(s);
   $('big').textContent = c.w + ' × ' + c.h;
   $('sub').textContent = s + 'p · ' + c.dpi + ' DPI · ' + ratioText();
-  for (const b of $('presets').children) b.classList.toggle('on', +b.dataset.s === s);
+  $('presets').value = s; if ($('presets').selectedIndex < 0) $('presets').value = '';
 }
 function syncSlider() {
   const max = maxShort();
@@ -348,27 +365,22 @@ function syncSlider() {
   if (+sl.value > max) sl.value = max;
   if (+sl.value < +sl.min) sl.value = sl.min;
   $('rangeMax').textContent = max + 'p';
-  for (const b of $('presets').children) b.disabled = +b.dataset.s > max;
+  for (const o of $('presets').options) o.disabled = +o.value > max;
   preview();
 }
-function setRatio(name, value) {
-  ratio = value;
-  ratioName = name;
-  for (const b of $('ratios').children) b.classList.toggle('on', b.dataset.name === name);
-  syncSlider();
+function flip(n) { return hz || !n.includes(':') ? n : n.split(':').reverse().join(':'); }
+function fillRatios() {
+  $('ratios').replaceChildren(...RATIOS.map(([n]) => new Option(flip(n), n)));
+  $('ratios').value = ratioName;
+  $('hz').checked = hz;
 }
-for (const [name, value] of RATIOS) {
-  const b = document.createElement('button');
-  b.type = 'button';
-  b.textContent = name;
-  b.dataset.name = name;
-  b.onclick = () => setRatio(name, value);
-  $('ratios').append(b);
-}
+$('ratios').onchange = () => { [ratioName, ratio] = RATIOS.find(r => r[0] === $('ratios').value); syncSlider(); };
+$('hz').onchange = () => { hz = $('hz').checked; fillRatios(); syncSlider(); };
+$('presets').onchange = () => { if ($('presets').value) $('slider').value = $('presets').value; preview(); };
 function adoptCurrent(d) {
   // Move the slider and ratio buttons to the resolution the phone is using now.
   const sp = Math.min(d.w, d.h);
-  let startShort = sp, startName = 'Screen', startRatio = 0;
+  let startShort = sp, startName = 'Default', startRatio = 0;
   const m = /^(\d+)x(\d+)$/.exec(d.now);
   if (m) {
     const nw = +m[1], nh = +m[2];
@@ -378,12 +390,13 @@ function adoptCurrent(d) {
       if (match) { startShort = cs; startName = match[0]; startRatio = match[1]; }
     }
   }
+  hz = !!m && +m[1] > +m[2] && d.w < d.h;
   ratio = startRatio;
   ratioName = startName;
   $('slider').min = 320;
   $('slider').max = sp;      // set before value, or the browser clamps it
   $('slider').value = startShort;
-  for (const b of $('ratios').children) b.classList.toggle('on', b.dataset.name === startName);
+  fillRatios();
   syncSlider();
 }
 function initScreen(d) {
@@ -392,15 +405,7 @@ function initScreen(d) {
   for (const s of [sp, 1080, 900, 720, 540, 480, 360]) {
     if (s <= sp && !chips.includes(s)) chips.push(s);
   }
-  $('presets').textContent = '';
-  for (const s of chips) {
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.textContent = s + 'p';
-    b.dataset.s = s;
-    b.onclick = () => { if (!b.disabled) { $('slider').value = s; preview(); } };
-    $('presets').append(b);
-  }
+  $('presets').replaceChildren(new Option('Choose a size…', ''), ...chips.map(s => new Option(s + 'p', s)));
   adoptCurrent(d);
 }
 async function refresh() {
@@ -454,7 +459,7 @@ async function screenAction(action, value) {
   }
 }
 $('slider').addEventListener('input', preview);
-$('applyBtn').onclick = () => screenAction('screen_apply', $('slider').value + ':' + ratio);
+$('applyBtn').onclick = () => screenAction('screen_apply', $('slider').value + ':' + ratio + (hz ? ':h' : ''));
 $('resetBtn').onclick = () => {
   if (confirm("Reset to the phone's default resolution and DPI?")) screenAction('screen_reset');
 };
@@ -503,7 +508,8 @@ function renderApps() {
   const showSys = $('sys').checked;
   list.textContent = '';
   let shown = 0;
-  for (const a of apps) {
+  $('sortName').textContent = sort === 'used' ? 'Last used' : 'A–Z';
+  for (const a of sort === 'used' ? [...apps].sort((x, y) => y.used - x.used) : apps) {
     if (!a.user && !showSys) continue;
     if (query && !(a.name + ' ' + a.pkg).toLowerCase().includes(query)) continue;
     shown++;
@@ -511,6 +517,12 @@ function renderApps() {
     row.type = 'button';
     row.className = 'app';
     const name = addAppText(row, a);
+    if (a.active) {
+      const act = document.createElement('span');
+      act.className = 'badge act';
+      act.textContent = 'Active';
+      name.append(act);
+    }
     if (a.disabled) {
       const badge = document.createElement('span');
       badge.className = 'badge';
@@ -817,10 +829,13 @@ async function ramAction(action, extra) {
   if (ramBusy) return;
   ramBusy = true;
   ramButtons();
+  $('ramResult').hidden = true;
   $('ramPill').textContent = action === 'ram_close' ? 'Closing…' : 'Working…';
   try {
     const r = await api('/api/act', Object.assign({ action: action }, extra || {}));
-    showToast(r.ok ? (r.output || 'Done.') : ('Failed: ' + (r.output || 'unknown error')), r.ok);
+    const text = r.ok ? (r.output || 'Done.') : ('Failed: ' + (r.output || 'unknown error'));
+    showToast(text, r.ok);
+    if (action === 'ram_close') { $('ramResult').textContent = text; $('ramResult').hidden = false; }
   } catch (e) {
     showToast(e.message, false);
   } finally {
@@ -858,6 +873,74 @@ $('ramSaveSel').onclick = () => {
   ramAction('ram_list_save', { name: name, pkgs: [...ramSelected] });
 };
 
+$('sortBtn').onclick = () => {
+  sort = sort === 'used' ? 'name' : 'used';
+  $('remember').hidden = sort === (localStorage.getItem('adbtune.sort') || 'name');
+  renderApps();
+  loadApps();
+};
+$('rememberYes').onclick = () => { localStorage.setItem('adbtune.sort', sort); $('remember').hidden = true; };
+
+const profiles = () => JSON.parse(localStorage.getItem('adbtune.profiles') || '[]');
+function putProfiles(list) { localStorage.setItem('adbtune.profiles', JSON.stringify(list)); showProfiles(); }
+function showProfiles() {
+  const chip = (text, fn) => { const b = document.createElement('button'); b.textContent = text; b.onclick = fn; return b; };
+  $('profiles').replaceChildren(...profiles().flatMap((p, i) => [
+    chip(p.name, () => screenAction('screen_profile', p.size + ':' + p.dpi)),
+    chip('×', () => { if (confirm('Delete profile "' + p.name + '"?')) putProfiles(profiles().filter((_, j) => j !== i)); })
+  ]));
+}
+$('saveProfile').onclick = () => {
+  if (!state) return;
+  const size = state.now, dpi = state.nowDpi;
+  const name = (prompt('Profile name:', size + ' · ' + dpi + ' DPI') || '').trim();
+  if (name) putProfiles([...profiles().filter(p => p.name !== name), { name, size, dpi }]);
+};
+showProfiles();
+
+const wrap = document.querySelector('.wrap'), pencil = $('editBtn').innerHTML;
+const cards = () => [...wrap.querySelectorAll(':scope > details')];
+try { for (const id of JSON.parse(localStorage.getItem('adbtune.order') || '[]')) if ($(id)) wrap.append($(id)); } catch (e) {}
+let wasOpen;
+for (const card of cards()) {
+  const grip = document.createElement('span');
+  grip.className = 'grip';
+  grip.innerHTML = '<svg width="18" height="18" fill="currentColor"><circle cx="5" cy="5" r="2"/><circle cx="13" cy="5" r="2"/><circle cx="5" cy="13" r="2"/><circle cx="13" cy="13" r="2"/></svg>';
+  card.querySelector('summary').append(grip);
+  card.querySelector('summary').addEventListener('click', e => { if (editing) e.preventDefault(); });
+  grip.onpointerdown = e => {
+    e.preventDefault();
+    const move = ev => {
+      const next = cards().filter(c => c !== card).find(c => ev.clientY < c.getBoundingClientRect().top + c.offsetHeight / 2);
+      if (next) wrap.insertBefore(card, next); else wrap.append(card);
+    };
+    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); removeEventListener('pointercancel', up); };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', up);
+  };
+}
+$('editBtn').onclick = () => {
+  editing = !editing;
+  if (editing) wasOpen = new Map(cards().map(c => [c, c.open]));
+  else localStorage.setItem('adbtune.order', JSON.stringify(cards().map(c => c.id)));
+  wrap.classList.toggle('editing', editing);
+  for (const c of cards()) c.open = editing ? false : wasOpen.get(c);
+  $('editBtn').innerHTML = editing ? 'Save' : pencil;
+};
+if (window.Native) { $('menuBtn').hidden = false; $('menuBtn').onclick = () => Native.menu(); }
+
+setInterval(async () => {
+  if (document.hidden || !ram || ramBusy) return;
+  try {
+    const m = await api('/api/mem');
+    ram.available = m.available;
+    $('ramPill').textContent = m.available + ' MB free';
+    $('ramBig').textContent = m.available + ' MB available';
+    $('ramSub').textContent = 'of ' + m.total + ' MB · ' + (m.total - m.available) + ' MB in use';
+    $('ramFill').style.width = (m.available / m.total * 100) + '%';
+  } catch (e) {}
+}, 3000);
 setInterval(() => { if (!document.hidden) refresh(); }, 1000);
 refresh();
 loadApps();

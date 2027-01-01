@@ -24,8 +24,7 @@ Your adbtune page as a phone app. No Termux, no Shizuku.
    expire after a week without connecting.
 
 ## PC access
-Wi-Fi access > set a password > Turn on. Your ADB Tune app on the PC then asks for it once.
-If the phone's IP is no longer 192.168.0.161, build the PC app again with the new one.
+Menu (top left) > Wi-Fi access > Turn on. No password, so turn it off when not in use.
 
 ## Test these
 - Change resolution and don't press Keep: it changes back after 15 s.

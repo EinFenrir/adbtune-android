@@ -22,7 +22,10 @@ public class Receiver extends BroadcastReceiver {
                 app.background.execute(() -> {
                     try {
                         app.adb.retryNow();
-                        Notif.show(app, app.core.close(null).out);
+                        String out = app.core.close(null).out;
+                        Notif.show(app, out);
+                        new android.os.Handler(android.os.Looper.getMainLooper()).post(() ->
+                                android.widget.Toast.makeText(app, out, android.widget.Toast.LENGTH_LONG).show());
                     } catch (Exception e) {
                         Notif.show(app, "Failed: " + e.getMessage());
                     } finally {

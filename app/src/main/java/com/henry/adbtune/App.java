@@ -45,6 +45,14 @@ public class App extends Application implements Core.Host {
         }
         startWeb();
         Notif.show(this, null);
+        // Refresh the free RAM in the notification, only while the screen is on.
+        android.os.Handler h = new android.os.Handler(android.os.Looper.getMainLooper());
+        h.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (getSystemService(android.os.PowerManager.class).isInteractive()) Notif.show(App.this, null);
+                h.postDelayed(this, 10000);
+            }
+        }, 10000);
     }
 
     SharedPreferences prefs() { return getSharedPreferences("app", MODE_PRIVATE); }
@@ -70,7 +78,7 @@ public class App extends Application implements Core.Host {
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) != -1) page.write(buf, 0, n);
-            web = new Web(core, page.toString("UTF-8"), token(), prefs().getString("password", null), PORT);
+            web = new Web(core, page.toString("UTF-8"), token(), prefs().getBoolean("wifi", false) ? "on" : null, PORT);
             webError = null;
         } catch (IOException e) {
             webError = "Port " + PORT + " is busy. Close the old adbtune in Termux, then reopen this app.";
@@ -81,7 +89,7 @@ public class App extends Application implements Core.Host {
     void connect() {
         background.execute(() -> {
             adb.retryNow();
-            adb.ensure();
+            if (adb.ensure() == null) adb.sh("appops set " + getPackageName() + " GET_USAGE_STATS allow", 30);
         });
     }
 
@@ -103,6 +111,16 @@ public class App extends Application implements Core.Host {
     }
 
     // ---- Core.Host
+
+    @Override
+    public Map<String, Long> lastUsed() {
+        Map<String, Long> out = new HashMap<>();
+        long now = System.currentTimeMillis();
+        for (android.app.usage.UsageStats u : getSystemService(android.app.usage.UsageStatsManager.class)
+                .queryAndAggregateUsageStats(now - 90L * 86400000, now).values())
+            out.put(u.getPackageName(), u.getLastTimeUsed());
+        return out;
+    }
 
     @Override public Core.Result sh(String command, int seconds) { return adb.sh(command, seconds); }
 

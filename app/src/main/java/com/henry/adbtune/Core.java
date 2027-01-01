@@ -37,6 +37,7 @@ public class Core {
         /** {availableMB, totalMB} */
         int[] memory();
         JSONObject battery() throws JSONException;
+        default Map<String, Long> lastUsed() { return new HashMap<>(); }
     }
 
     public static final int UNDO_SECONDS = 15, MIN_SHORT = 320;
@@ -166,18 +167,23 @@ public class Core {
                 .put("nowDpi", s.nowDpi).put("left", left).put("undoSeconds", UNDO_SECONDS).put("minShort", MIN_SHORT);
     }
 
-    private synchronized Result apply(int shortSide, double ratio) {
+    private synchronized Result apply(int shortSide, double ratio, boolean wide) {
         Screen s = readScreen();
         int sp = Math.min(s.w, s.h), lp = Math.max(s.w, s.h);
         if (ratio == 0) ratio = (double) lp / sp;
         if (!(ratio >= 1 && ratio <= MAX_RATIO)) return fail("Aspect ratio must be between 1:1 and 2.4:1.");
         int limit = Math.min(sp, (int) (lp / ratio + 1e-6) / 2 * 2);
+        if (wide) limit = Math.min(limit, (int) (sp / ratio + 1e-6) * 2);   // wm caps width at twice the panel
         if (shortSide < MIN_SHORT || shortSide > limit)
             return fail("Resolution must be between 320 and " + limit + " at this aspect ratio.");
         int longSide = (int) (shortSide * ratio / 2 + 0.5) * 2;
         int dpi = (int) ((double) s.dpi * shortSide / sp + 0.5);
-        String size = s.w < s.h ? shortSide + "x" + longSide : longSide + "x" + shortSide;
+        String size = !wide && s.w < s.h ? shortSide + "x" + longSide : longSide + "x" + shortSide;
 
+        return change(s, size, dpi);
+    }
+
+    private synchronized Result change(Screen s, String size, int dpi) {
         // While an earlier change is unconfirmed, keep its undo point.
         if (pendingUndo == null) pendingUndo = s.undo;
         writeLines(undoFile(), Collections.singletonList(pendingUndo));
@@ -241,12 +247,17 @@ public class Core {
     private Result screen(String action, String value) {
         switch (action) {
             case "screen_apply": {
-                String[] p = value.split(":", 2);
+                String[] p = value.split(":");
                 try {
-                    return apply(Integer.parseInt(p[0]), p.length < 2 || p[1].isEmpty() ? 0 : Double.parseDouble(p[1]));
+                    return apply(Integer.parseInt(p[0]), p.length < 2 || p[1].isEmpty() ? 0 : Double.parseDouble(p[1]), p.length > 2);
                 } catch (NumberFormatException e) {
                     return fail("Invalid resolution request.");
                 }
+            }
+            case "screen_profile": {
+                String[] p = value.split(":");
+                if (p.length != 2 || !p[0].matches("\\d{3,4}x\\d{3,4}")) return fail("Invalid profile.");
+                return change(readScreen(), p[0], (int) number(p[1], 72, 640));
             }
             case "screen_keep":
                 forget();
@@ -348,12 +359,18 @@ public class Core {
 
     // ---- RAM
 
+    int[] memory() { return host.memory(); }
+
     public JSONArray listApps() throws JSONException {
         List<App> apps = new ArrayList<>(host.apps());
         apps.sort(Comparator.comparing((App a) -> a.name.toLowerCase(Locale.ROOT)).thenComparing(a -> a.pkg));
+        Set<String> active = new HashSet<>();
+        for (String line : sh("ps -A -o NAME").out.split("\n")) active.add(line.trim().split(":")[0]);
+        Map<String, Long> used = host.lastUsed();
         JSONArray out = new JSONArray();
         for (App a : apps)
-            out.put(new JSONObject().put("pkg", a.pkg).put("name", a.name).put("user", a.user).put("disabled", a.disabled));
+            out.put(new JSONObject().put("pkg", a.pkg).put("name", a.name).put("user", a.user).put("disabled", a.disabled)
+                    .put("active", !a.stopped && active.contains(a.pkg)).put("used", used.getOrDefault(a.pkg, 0L)));
         return out;
     }
 
@@ -400,6 +417,23 @@ public class Core {
         return new ArrayList<>(out);
     }
 
+    /** Apps on screen, plus the one used most recently. Only "Close all" spares these. */
+    private Set<String> inUse() {
+        String[] parts = sh("am stack list | grep visible=true; dumpsys window | grep -E 'mCurrentFocus|mFocusedApp';"
+                + "echo ---; dumpsys activity recents | grep 'Recent #'").out.split("---", 2);
+        Set<String> out = new HashSet<>();
+        Matcher m = Pattern.compile("([A-Za-z]\\w*(?:\\.\\w+)+)/").matcher(parts[0]);
+        while (m.find()) out.add(m.group(1));
+        if (parts.length > 1) for (String line : parts[1].split("\n")) {
+            String p = find("(?:A=\\d+:|I=)([\\w.]+)", line);
+            if (p != null && !line.contains("type=home") && !p.equals("com.henry.adbtune")) {
+                out.add(p);
+                break;
+            }
+        }
+        return out;
+    }
+
     /** items == null closes everything that is running. */
     public Result close(List<String> items) {
         Set<String> keep;
@@ -410,6 +444,7 @@ public class Core {
         }
         keep.addAll(kept());
         if (items == null) {
+            keep.addAll(inUse());
             items = new ArrayList<>();
             for (App a : running(keep)) items.add(a.pkg);
         }
@@ -429,7 +464,7 @@ public class Core {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        String msg = "Closed " + closed + " app(s). Available RAM: " + before + " MB -> " + host.memory()[0] + " MB" + note;
+        String msg = "Closed " + closed + " app(s). Free RAM: " + before + " MB -> " + host.memory()[0] + " MB" + note;
         if (!failed.isEmpty()) msg += "\nFailed: " + String.join(", ", failed);
         return new Result(closed > 0 ? 0 : 1, msg);
     }
