@@ -137,7 +137,7 @@ public class MainActivity extends Activity {
         sv.addView(tv);
         sv.post(() -> sv.fullScroll(ScrollView.FOCUS_DOWN));
         new AlertDialog.Builder(this)
-                .setTitle("adbtune log (v1.4.2)")
+                .setTitle("adbtune log (v1.4.3)")
                 .setView(sv)
                 .setPositiveButton("Copy", (d, w) -> {
                     ClipboardManager cm = getSystemService(ClipboardManager.class);

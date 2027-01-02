@@ -437,34 +437,43 @@ function syncScreenBusy() {
   for (const id of ['applyBtn', 'resetBtn', 'dpiBtn', 'animBtn']) $(id).disabled = busy;
   for (const b of $('profiles').querySelectorAll('button')) b.disabled = busy;
 }
-async function refresh() {
-  if (refreshing) return;
+let refreshQueued = false, keepDeadline = 0;
+function renderCountdown(left) {
+  $('countNum').textContent = left + ' s';
+  const total = (state && state.undoSeconds) || UNDO_SECONDS;
+  $('barFill').style.width = Math.max(0, Math.min(100, left / total * 100)) + '%';
+}
+function applyScreen(d) {
+  const first = !state;
+  const prev = state;
+  const wasWaiting = !!(prev && prev.left > 0);
+  state = Object.assign({}, prev || {}, d);
+  const waiting = state.left > 0;
+  keepDeadline = waiting ? Date.now() + state.left * 1000 : 0;
+  if (first) {
+    initScreen(state);
+  } else if (!waiting) {
+    const changed = prev.now !== d.now || prev.nowDpi !== d.nowDpi;
+    if (wasWaiting || changed) adoptCurrent(state);
+  }
+  $('dot').className = 'dot ok';
+  $('status').textContent = 'Connected';
+  $('currentPill').textContent = state.now.replace('x', ' × ') + ' · ' + state.nowDpi + ' DPI';
+  $('physical').textContent = 'Phone: ' + state.w + ' × ' + state.h + ' · ' + state.dpi + ' DPI';
+  $('confirm').hidden = !waiting;
+  $('idle').hidden = waiting;
+  if (waiting) renderCountdown(state.left);
+}
+async function refresh(force) {
+  if (refreshing) {
+    if (force) refreshQueued = true;
+    return;
+  }
   refreshing = true;
   try {
     const d = await api('/api/screen');
     if (d.error) throw new Error(d.error);
-    const first = !state;
-    const prev = state;
-    const wasWaiting = !!(prev && prev.left > 0);
-    state = Object.assign({}, prev || {}, d);
-    const waiting = state.left > 0;
-    if (first) {
-      initScreen(state);
-    } else if (!waiting) {
-      const changed = prev.now !== d.now || prev.nowDpi !== d.nowDpi;
-      if (wasWaiting || changed) adoptCurrent(state);
-    }
-    $('dot').className = 'dot ok';
-    $('status').textContent = 'Connected';
-    $('currentPill').textContent = state.now.replace('x', ' × ') + ' · ' + state.nowDpi + ' DPI';
-    $('physical').textContent = 'Phone: ' + state.w + ' × ' + state.h + ' · ' + state.dpi + ' DPI';
-    $('confirm').hidden = !waiting;
-    $('idle').hidden = waiting;
-    if (waiting) {
-      $('countNum').textContent = state.left + ' s';
-      const total = state.undoSeconds || UNDO_SECONDS;
-      $('barFill').style.width = Math.max(0, Math.min(100, state.left / total * 100)) + '%';
-    }
+    applyScreen(d);
   } catch (e) {
     $('dot').className = 'dot bad';
     $('status').textContent = 'Not connected';
@@ -474,6 +483,10 @@ async function refresh() {
     }
   } finally {
     refreshing = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      refresh(false);
+    }
   }
 }
 async function screenAction(action, value, label) {
@@ -487,8 +500,14 @@ async function screenAction(action, value, label) {
     syncScreenBusy();
     if (label) showToast(label, true);
   }
+  let gotScreen = false, lastOk = false;
   try {
     const r = await api('/api/act', { action: action, value: value == null ? '' : String(value) });
+    lastOk = !!r.ok;
+    if (r.screen) {
+      applyScreen(r.screen);
+      gotScreen = true;
+    }
     showToast(r.ok ? (r.output || 'Done.') : ('Failed: ' + (r.output || 'unknown error')), r.ok);
   } catch (e) {
     showToast(e.message, false);
@@ -497,7 +516,7 @@ async function screenAction(action, value, label) {
       busy = false;
       syncScreenBusy();
     }
-    await refresh();
+    if (!gotScreen || !lastOk) await refresh(true);
     scheduleScreen();
   }
 }
@@ -978,13 +997,28 @@ $('editBtn').onclick = () => {
 };
 if (window.Native) { $('menuBtn').hidden = false; $('menuBtn').onclick = () => Native.menu(); }
 
-let screenTimer = 0;
+let screenTimer = 0, nextScreenPoll = 0;
 function scheduleScreen() {
   clearTimeout(screenTimer);
+  const waiting = !!(state && state.left > 0);
+  if (waiting && !nextScreenPoll) nextScreenPoll = Date.now() + 3000;
+  if (!waiting) nextScreenPoll = 0;
   screenTimer = setTimeout(async () => {
-    if (!document.hidden) await refresh();
+    if (!document.hidden) {
+      if (state && state.left > 0) {
+        const left = Math.max(0, Math.ceil((keepDeadline - Date.now()) / 1000));
+        state.left = left;
+        renderCountdown(left);
+        if (left <= 0 || Date.now() >= nextScreenPoll) {
+          nextScreenPoll = Date.now() + 3000;
+          await refresh(left <= 0);
+        }
+      } else {
+        await refresh(false);
+      }
+    }
     scheduleScreen();
-  }, state && state.left > 0 ? 1000 : 10000);
+  }, waiting ? 1000 : 10000);
 }
 function updateMemory(m) {
   if (!ram) return;

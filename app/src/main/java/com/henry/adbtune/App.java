@@ -39,6 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
 
 public class App extends Application implements Core.Host {
     static final int PORT = 8765;
@@ -69,7 +70,7 @@ public class App extends Application implements Core.Host {
             AppLog.e("UNCAUGHT on thread " + t.getName(), e);
             if (prev != null) prev.uncaughtException(t, e);
         });
-        AppLog.i("App.onCreate v1.4.2 pid=" + android.os.Process.myPid()
+        AppLog.i("App.onCreate v1.4.3 pid=" + android.os.Process.myPid()
                 + " sdk=" + Build.VERSION.SDK_INT + " " + selfMemSummary());
 
         try {
@@ -412,6 +413,10 @@ public class App extends Application implements Core.Host {
     @Override public long clock() { return SystemClock.elapsedRealtime(); }
 
     @Override public Core.Result sh(String command, int seconds) { return adb.sh(command, seconds); }
+
+    @Override public Core.Result sh(String command, int seconds, int idleSeconds, int retries, Consumer<String> onLine) {
+        return adb.sh(command, seconds, idleSeconds, retries, onLine);
+    }
 
     @Override public int sdk() { return Build.VERSION.SDK_INT; }
 

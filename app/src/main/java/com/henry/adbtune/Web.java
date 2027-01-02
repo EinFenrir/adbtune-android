@@ -144,15 +144,20 @@ public class Web {
                 }
                 else if (method.equals("GET") && target.equals("/api/ram")) reply = core.ramState();
                 else if (method.equals("POST") && target.equals("/api/act")) {
+                    JSONObject req = new JSONObject(text);
                     Core.Result r;
                     core.begin();
                     try {
-                        r = core.act(new JSONObject(text));
+                        r = core.act(req);
                     } finally {
                         core.end();
                     }
                     String o = r.out.length() > 600 ? r.out.substring(r.out.length() - 600) : r.out;
                     reply.put("ok", r.code == 0 && !BAD.matcher(r.out).find()).put("output", o);
+                    if (req.optString("action").startsWith("screen_")) {
+                        JSONObject snap = core.screenSnapshot();
+                        if (snap != null) reply.put("screen", snap);
+                    }
                 } else {
                     send(out, 404, "application/json", "{\"error\":\"Not found\"}", "");
                     return;

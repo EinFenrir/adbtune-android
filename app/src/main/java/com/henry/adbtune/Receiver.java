@@ -33,6 +33,16 @@ public class Receiver extends BroadcastReceiver {
                 Notif.show(app, "Closing apps\u2026");
                 PendingResult pending = goAsync();
                 AtomicBoolean finished = new AtomicBoolean(false);
+                Handler main = new Handler(Looper.getMainLooper());
+                Runnable finish = () -> {
+                    if (finished.compareAndSet(false, true)) {
+                        try {
+                            pending.finish();
+                        } catch (IllegalStateException ignored) {
+                        }
+                    }
+                };
+                main.postDelayed(finish, 9000L);
                 long t0 = SystemClock.elapsedRealtime();
                 app.actions.execute(() -> {
                     String result;
@@ -56,11 +66,12 @@ public class Receiver extends BroadcastReceiver {
                     }
                     Notif.show(app, result);
                     String summary = result.split("\n", 2)[0];
-                    new Handler(Looper.getMainLooper()).post(() -> {
+                    main.post(() -> {
+                        main.removeCallbacks(finish);
                         try {
                             Toast.makeText(app, summary, Toast.LENGTH_LONG).show();
                         } finally {
-                            if (finished.compareAndSet(false, true)) pending.finish();
+                            finish.run();
                         }
                     });
                 });
