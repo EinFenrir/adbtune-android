@@ -17,4 +17,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: adbtune-apk
-          path: app/build/outputs/apk/debug/ADBTune.apk
+          path: app/build/outputs/apk/debug/app-debug.apk
