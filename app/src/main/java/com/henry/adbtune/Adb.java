@@ -42,7 +42,8 @@ public class Adb extends AbsAdbConnectionManager {
     private final Certificate cert;
     private final ExecutorService pool = Executors.newCachedThreadPool();
     private final Object connectLock = new Object();
-    private final Semaphore shellSlots = new Semaphore(4);
+    // Strictly serialize shell streams to prevent overlapping-stream hangs on 127.0.0.1:5555.
+    private final Semaphore shellSlots = new Semaphore(1, true);
     private final AtomicLong connGen = new AtomicLong(0);
     private final AtomicInteger consecutiveTimeouts = new AtomicInteger(0);
     private volatile long failedAt;
@@ -168,6 +169,24 @@ public class Adb extends AbsAdbConnectionManager {
         }
     }
 
+    private void closeStreamSoon(AdbStream st) {
+        if (st == null) return;
+        CountDownLatch done = new CountDownLatch(1);
+        pool.execute(() -> {
+            try {
+                st.close();
+            } catch (Exception ignored) {
+            } finally {
+                done.countDown();
+            }
+        });
+        try {
+            done.await(400, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     /**
      * Returns null when connected, otherwise what is wrong.
      * Tries 127.0.0.1:5555 first, then Wireless debugging over Wi-Fi (mDNS).
@@ -247,9 +266,9 @@ public class Adb extends AbsAdbConnectionManager {
     Core.Result sh(String command, int seconds) {
         boolean acquired = false;
         try {
-            acquired = shellSlots.tryAcquire(Math.max(5, seconds), TimeUnit.SECONDS);
+            acquired = shellSlots.tryAcquire(Math.max(6, seconds), TimeUnit.SECONDS);
             if (!acquired) {
-                AppLog.w("Adb.sh: busy (no slot after " + seconds + "s): " + shortCmd(command));
+                AppLog.w("Adb.sh: busy (no slot after " + Math.max(6, seconds) + "s): " + shortCmd(command));
                 return new Core.Result(1, "ADB is busy. Try again in a moment.");
             }
             Core.Result r = shOnce(command, seconds, true);
@@ -276,6 +295,7 @@ public class Adb extends AbsAdbConnectionManager {
         final AtomicReference<AdbStream> streamRef = new AtomicReference<>();
         final AtomicBoolean opened = new AtomicBoolean(false);
         final AtomicBoolean openFailed = new AtomicBoolean(false);
+        final AtomicBoolean aborted = new AtomicBoolean(false);
 
         Future<Core.Result> job = pool.submit(() -> {
             // The shell service gives no exit code, so print it ourselves.
@@ -293,16 +313,20 @@ public class Adb extends AbsAdbConnectionManager {
                 ByteArrayOutputStream all = new ByteArrayOutputStream();
                 byte[] buf = new byte[8192];
                 InputStream in = s.openInputStream();
+                IOException readErr = null;
                 try {
                     int n;
                     while ((n = in.read(buf)) != -1) all.write(buf, 0, n);
                 } catch (IOException closed) {
-                    // Some phones end the stream with an error instead of EOF.
-                    AppLog.d("Adb.sh: stream read ended with " + closed.getClass().getSimpleName() + " for " + shortCmd(command));
+                    // Some phones end every shell stream with an IOException instead of EOF.
+                    readErr = closed;
                 }
                 String out = new String(all.toByteArray(), StandardCharsets.UTF_8).replace("\r", "");
                 int i = out.lastIndexOf("@@rc=");
                 if (i < 0) {
+                    if (readErr != null && !aborted.get()) {
+                        AppLog.d("Adb.sh: truncated read (" + readErr.getClass().getSimpleName() + ") for " + shortCmd(command));
+                    }
                     return new Core.Result(1, "The connection dropped.");
                 }
                 Matcher m = RC_PATTERN.matcher(out.substring(i + 5).trim());
@@ -324,42 +348,35 @@ public class Adb extends AbsAdbConnectionManager {
                 disconnectIfSameGen(myGen, "stream dropped without @@rc");
                 return allowRetryOnOpenError ? null : r;
             }
-            consecutiveTimeouts.set(0);
+            if (connGen.get() == myGen) consecutiveTimeouts.set(0);
             if (r.code != 0 || ms >= 1500) {
                 AppLog.d("Adb.sh rc=" + r.code + " (" + ms + "ms): " + shortCmd(command)
                         + (r.code != 0 ? " -> " + shortCmd(r.out) : ""));
             }
             return r;
         } catch (TimeoutException e) {
+            aborted.set(true);
             job.cancel(true);
             AdbStream st = streamRef.getAndSet(null);
             long ms = SystemClock.elapsedRealtime() - t0;
-            if (st != null) {
-                // Only close the single stalled stream first so other in-flight commands survive.
-                pool.execute(() -> {
-                    try {
-                        st.close();
-                    } catch (Exception ignored) {
-                    }
-                });
+            closeStreamSoon(st);
+            if (connGen.get() != myGen) {
+                AppLog.d("Adb.sh stale timeout ignored (gen=" + myGen + "->" + connGen.get()
+                        + ", " + ms + "ms): " + shortCmd(command));
+                return new Core.Result(1, "timed out");
             }
             int n = consecutiveTimeouts.incrementAndGet();
-            AppLog.w("Adb.sh timeout #" + n + " (" + ms + "ms, opened=" + opened.get() + "): " + shortCmd(command));
+            AppLog.w("Adb.sh timeout #" + n + " (" + ms + "ms, opened=" + opened.get()
+                    + ", gen=" + myGen + "): " + shortCmd(command));
             if (!opened.get() || n >= 2) {
                 disconnectIfSameGen(myGen, !opened.get() ? "openStream timed out" : "repeated command timeouts");
             }
             return new Core.Result(1, "timed out");
         } catch (Exception e) {
+            aborted.set(true);
             job.cancel(true);
             AdbStream st = streamRef.getAndSet(null);
-            if (st != null) {
-                pool.execute(() -> {
-                    try {
-                        st.close();
-                    } catch (Exception ignored) {
-                    }
-                });
-            }
+            closeStreamSoon(st);
             AppLog.w("Adb.sh error: " + e.getClass().getSimpleName() + ": " + e.getMessage() + " for " + shortCmd(command));
             disconnectIfSameGen(myGen, "shell exception");
             return new Core.Result(1, "The connection dropped.");

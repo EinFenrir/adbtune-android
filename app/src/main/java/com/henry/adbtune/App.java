@@ -57,6 +57,7 @@ public class App extends Application implements Core.Host {
     private volatile Set<String> launchable = Collections.emptySet();
     private final Object labelDiskLock = new Object();
     private volatile boolean labelCacheLoaded;
+    private volatile long lastNotifAt;
 
     @Override
     public void onCreate() {
@@ -68,7 +69,8 @@ public class App extends Application implements Core.Host {
             AppLog.e("UNCAUGHT on thread " + t.getName(), e);
             if (prev != null) prev.uncaughtException(t, e);
         });
-        AppLog.i("App.onCreate v1.4.1 pid=" + android.os.Process.myPid() + " sdk=" + Build.VERSION.SDK_INT);
+        AppLog.i("App.onCreate v1.4.2 pid=" + android.os.Process.myPid()
+                + " sdk=" + Build.VERSION.SDK_INT + " " + selfMemSummary());
 
         try {
             adb = new Adb(this);
@@ -78,7 +80,7 @@ public class App extends Application implements Core.Host {
             AppLog.e("App.onCreate init failed", e);
             throw new IllegalStateException(e);
         }
-        core.touch();
+        // Do NOT call core.touch() here: a clean auto-close restart stays quiet until actually used again.
         startWeb();
         Notif.show(this, null);
         // Ensure foreground service and ADB reconnect even if Listener.onListenerConnected lags or was skipped.
@@ -86,33 +88,75 @@ public class App extends Application implements Core.Host {
         Keep.start(this);
         connect();
 
-        // Every 10 s: reset the process if it has been idle, otherwise refresh free RAM while the screen is on.
+        // Check idle every 2 s once used (for accurate short timers), otherwise wake every 10 s for notification refresh.
+        lastNotifAt = SystemClock.elapsedRealtime();
         Handler h = new Handler(Looper.getMainLooper());
         h.postDelayed(new Runnable() {
             @Override public void run() {
-                if (idle()) closeSelf();
-                else {
+                long now = SystemClock.elapsedRealtime();
+                if (idle()) {
+                    closeSelf();
+                    return;
+                }
+                if (now - lastNotifAt >= 10000L) {
+                    lastNotifAt = now;
                     PowerManager pm = getSystemService(PowerManager.class);
                     if (pm != null && pm.isInteractive()) Notif.show(App.this, null);
                 }
-                h.postDelayed(this, 10000);
+                boolean fast = idleSeconds() > 0 && !MainActivity.visible && core.armedForIdle();
+                h.postDelayed(this, fast ? 2000L : 10000L);
             }
-        }, 10000);
+        }, 10000L);
     }
 
-    // ---- resetting ourselves when idle
+    static String selfMemSummary() {
+        long rssKb = -1, anonKb = -1;
+        try (BufferedReader r = new BufferedReader(new FileReader("/proc/self/status"))) {
+            String line;
+            while ((line = r.readLine()) != null) {
+                if (line.startsWith("VmRSS:")) rssKb = parseKb(line);
+                else if (line.startsWith("RssAnon:")) anonKb = parseKb(line);
+                if (rssKb >= 0 && anonKb >= 0) break;
+            }
+        } catch (IOException ignored) {
+        }
+        if (rssKb < 0 && anonKb < 0) return "mem=?";
+        return "rss=" + (rssKb >= 0 ? (rssKb / 1024) + "MB" : "?")
+                + " anon=" + (anonKb >= 0 ? (anonKb / 1024) + "MB" : "?");
+    }
 
-    /** Minutes without use before the app restarts itself fresh. 0 means never. */
-    int idleMinutes() { return prefs().getInt("idle", 5); }
+    private static long parseKb(String line) {
+        String[] p = line.trim().split("\\s+");
+        if (p.length >= 2) {
+            try {
+                return Long.parseLong(p[1]);
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return -1;
+    }
+
+    // ---- one-shot reset after actual use
+
+    /** Seconds without use before a clean one-shot restart. 0 means never. */
+    int idleSeconds() {
+        SharedPreferences p = prefs();
+        if (p.contains("idle_sec")) return p.getInt("idle_sec", 60);
+        return Math.max(0, p.getInt("idle", 5)) * 60;
+    }
+
+    /** Kept for compatibility with any caller referencing minutes. */
+    int idleMinutes() { return idleSeconds() / 60; }
 
     private boolean idle() {
-        int minutes = idleMinutes();
-        return minutes > 0 && !MainActivity.visible && core.idle(minutes * 60000L);
+        int seconds = idleSeconds();
+        return seconds > 0 && !MainActivity.visible && core.idle(seconds * 1000L);
     }
 
     /**
-     * Frees the app's memory. The bound notification listener makes Android start the app again;
-     * an alarm 2 s later makes sure of it, so the notification (with RAM) and the PC page keep working.
+     * Frees the app's memory (e.g. Chromium WebView native memory left after closing the UI).
+     * The bound notification listener and 2 s alarm bring the process back fresh and unarmed,
+     * so it will not restart again until you actually use the app.
      */
     private void closeSelf() {
         if (MainActivity.current != null) MainActivity.current.finishAndRemoveTask();
@@ -136,7 +180,8 @@ public class App extends Application implements Core.Host {
                 mode = "inexact-sec";
             }
         }
-        AppLog.i("closeSelf: idle=" + idleMinutes() + "m alarm=" + mode + " killing pid=" + android.os.Process.myPid());
+        AppLog.i("closeSelf: idle=" + idleSeconds() + "s " + selfMemSummary()
+                + " alarm=" + mode + " killing pid=" + android.os.Process.myPid());
         android.os.Process.killProcess(android.os.Process.myPid());
     }
 

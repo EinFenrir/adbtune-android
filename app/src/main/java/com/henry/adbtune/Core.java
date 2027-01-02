@@ -77,6 +77,7 @@ public class Core {
     private long pendingUntil;
     private long undoSeq;
     private long lastUse;
+    private boolean usedSinceStart;
     private int working;
     private volatile int ramVersion;
 
@@ -93,25 +94,37 @@ public class Core {
     public Core(Host host, File dir) {
         this.host = host;
         this.dir = dir;
+        this.lastUse = host.clock();
         new File(dir, "lists").mkdirs();
     }
 
     static boolean isPkg(String s) { return PKG.matcher(s).matches(); }
 
-    // ---- idle tracking, for closing the app itself
+    // ---- idle tracking, for one-shot clean restart after real use
 
-    public void touch() { synchronized (use) { lastUse = host.clock(); } }
+    public void touch() { synchronized (use) { usedSinceStart = true; lastUse = host.clock(); } }
+
+    public void markUsed() { synchronized (use) { usedSinceStart = true; lastUse = host.clock(); } }
 
     /** Wrap anything that must not be cut off between begin() and end(). */
     public void begin() { synchronized (use) { working++; lastUse = host.clock(); } }
 
     public void end() { synchronized (use) { working--; lastUse = host.clock(); } }
 
+    /** True when real activity happened in this process and nothing currently blocks a restart. */
+    public boolean armedForIdle() {
+        boolean hasUndo;
+        synchronized (screenLock) { hasUndo = pendingUndo != null; }
+        synchronized (use) {
+            return usedSinceStart && working == 0 && !hasUndo && !screenChanging.get() && !closingFlag.get();
+        }
+    }
+
     public boolean idle(long millis) {
         boolean hasUndo;
         synchronized (screenLock) { hasUndo = pendingUndo != null; }
         synchronized (use) {
-            return working == 0 && !hasUndo && !screenChanging.get() && !closingFlag.get()
+            return usedSinceStart && working == 0 && !hasUndo && !screenChanging.get() && !closingFlag.get()
                     && host.clock() - lastUse >= millis;
         }
     }
@@ -183,7 +196,7 @@ public class Core {
         Snap s = new Snap();
         s.keep.addAll(protectedNow());
         if (active) {
-            Result r = host.sh("ps -A -o NAME", 10);
+            Result r = host.sh("ps -A -o NAME", 6);
             if (r.code != 0) throw new IllegalStateException(r.out);
             for (String line : r.out.split("\n")) {
                 String name = line.trim();
@@ -215,7 +228,7 @@ public class Core {
     }
 
     private Screen readScreen() {
-        Result r = host.sh("wm size; wm density", 15);
+        Result r = host.sh("wm size; wm density", 6);
         String w = find("Physical size: (\\d+)x\\d+", r.out), h = find("Physical size: \\d+x(\\d+)", r.out);
         String d = find("Physical density: (\\d+)", r.out);
         if (r.code != 0 || w == null || d == null)
@@ -262,6 +275,14 @@ public class Core {
             return fail("Another screen change is already running. Wait a moment.");
         }
         try {
+            boolean alreadySame;
+            synchronized (screenLock) {
+                alreadySame = pendingUndo == null && size.equals(s.now) && dpi == s.nowDpi;
+            }
+            if (alreadySame) {
+                host.log("Core.change: already " + size + " @" + dpi + ", skipping");
+                return ok("Already " + size + " at " + dpi + " DPI.");
+            }
             final String undoCmd;
             final long mySeq;
             synchronized (screenLock) {
@@ -335,6 +356,7 @@ public class Core {
 
     /** Changes back. Keeps undo.txt briefly (TTL-bounded) if offline so a quick reconnect finishes rollback. */
     public void undo() {
+        markUsed();
         undoNow(-1);
     }
 
@@ -534,6 +556,7 @@ public class Core {
     // ---- actions
 
     public Result act(JSONObject data) {
+        markUsed();
         String action = data.optString("action"), pkg = data.optString("pkg"), value = data.optString("value");
         try {
             if (action.startsWith("screen_")) return screen(action, value);
@@ -567,7 +590,7 @@ public class Core {
         List<App> apps = new ArrayList<>(host.apps());
         apps.sort(Comparator.comparing((App a) -> a.name.toLowerCase(Locale.ROOT)).thenComparing(a -> a.pkg));
         Set<String> active = new HashSet<>();
-        Result ps = host.sh("ps -A -o NAME", 10);
+        Result ps = host.sh("ps -A -o NAME", 6);
         if (ps.code == 0) {
             for (String line : ps.out.split("\n")) {
                 String name = line.trim().split(":")[0];
@@ -645,6 +668,7 @@ public class Core {
 
     /** items == null closes everything that is running. */
     public Result close(List<String> items) {
+        markUsed();
         if (!closingFlag.compareAndSet(false, true)) {
             return ok("Already closing apps\u2026");
         }

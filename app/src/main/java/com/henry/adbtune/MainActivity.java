@@ -89,7 +89,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
-        AppLog.d("MainActivity.onDestroy");
+        AppLog.d("MainActivity.onDestroy " + App.selfMemSummary());
         if (current == this) current = null;
         if (web != null) {
             web.destroy();
@@ -99,15 +99,26 @@ public class MainActivity extends Activity {
     }
 
     private void autoClose() {
-        int[] minutes = {1, 5, 15, 0};
-        String[] names = {"After 1 minute", "After 5 minutes", "After 15 minutes", "Never"};
-        int checked = 1;
-        for (int i = 0; i < minutes.length; i++) if (minutes[i] == App.it.idleMinutes()) checked = i;
+        int[] seconds = {10, 15, 30, 60, 300, 900, 0};
+        String[] names = {
+                "After 10 seconds",
+                "After 15 seconds",
+                "After 30 seconds",
+                "After 1 minute",
+                "After 5 minutes",
+                "After 15 minutes",
+                "Never"
+        };
+        int cur = App.it.idleSeconds();
+        int checked = 3;
+        for (int i = 0; i < seconds.length; i++) if (seconds[i] == cur) checked = i;
         new AlertDialog.Builder(this)
-                .setTitle("Auto-close when idle")
+                .setTitle("Auto-close after use")
                 .setSingleChoiceItems(names, checked, (d, i) -> {
-                    App.it.prefs().edit().putInt("idle", minutes[i]).apply();
-                    AppLog.i("Auto-close set to " + minutes[i] + "m");
+                    App.it.prefs().edit().putInt("idle_sec", seconds[i]).apply();
+                    String label = seconds[i] == 0 ? "never"
+                            : (seconds[i] < 60 ? seconds[i] + "s" : (seconds[i] / 60) + "m");
+                    AppLog.i("Auto-close set to " + label);
                     d.dismiss();
                 })
                 .show();
@@ -126,7 +137,7 @@ public class MainActivity extends Activity {
         sv.addView(tv);
         sv.post(() -> sv.fullScroll(ScrollView.FOCUS_DOWN));
         new AlertDialog.Builder(this)
-                .setTitle("adbtune log (v1.4.1)")
+                .setTitle("adbtune log (v1.4.2)")
                 .setView(sv)
                 .setPositiveButton("Copy", (d, w) -> {
                     ClipboardManager cm = getSystemService(ClipboardManager.class);
