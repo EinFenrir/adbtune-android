@@ -26,9 +26,15 @@ Your adbtune page as a phone app. No Termux, no Shizuku.
 ## PC access
 Menu (top left) > Wi-Fi access > Turn on. No password, so turn it off when not in use.
 
+## Auto-close
+After 5 idle minutes the app closes itself to free its memory. Change the time, or pick Never,
+under Menu > Auto-close. The notification stays and "Close all apps" still works, but its RAM
+figure is hidden until the app runs again, and the PC page stops until then.
+
 ## Test these
 - Change resolution and don't press Keep: it changes back after 15 s.
-- "Close all apps" in the notification.
+- "Close all apps" in the notification while another app is on screen: that app must stay open.
+- Set Auto-close to 1 minute, leave the app, wait 2 minutes, then use the notification button.
 - Force stop adbtune: does the notification come back? (Not guaranteed.)
 - Restart the phone with Wi-Fi on, then use "Close all apps".
 

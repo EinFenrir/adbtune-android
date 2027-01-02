@@ -106,6 +106,9 @@ public class Web {
                 else send(out, 403, "text/plain", "Not allowed", "");
                 return;
             }
+            // Opening the page, or anything from another device, counts as using the app.
+            // The phone's own background polling does not.
+            if (target.equals("/") || !s.getInetAddress().isLoopbackAddress()) core.touch();
             if (method.equals("GET") && target.equals("/")) {
                 send(out, 200, "text/html", page, "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
                         + "script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'\r\n");
@@ -123,7 +126,13 @@ public class Web {
                 }
                 else if (method.equals("GET") && target.equals("/api/ram")) reply = core.ramState();
                 else if (method.equals("POST") && target.equals("/api/act")) {
-                    Core.Result r = core.act(new JSONObject(text));
+                    Core.Result r;
+                    core.begin();
+                    try {
+                        r = core.act(new JSONObject(text));
+                    } finally {
+                        core.end();
+                    }
                     String o = r.out.length() > 600 ? r.out.substring(r.out.length() - 600) : r.out;
                     reply.put("ok", r.code == 0 && !BAD.matcher(r.out).find()).put("output", o);
                 } else {

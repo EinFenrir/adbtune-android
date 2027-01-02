@@ -21,11 +21,14 @@ import java.net.*;
 import java.util.Collections;
 
 public class MainActivity extends Activity {
+    static MainActivity current;
+    static boolean visible;
     private WebView web;
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        current = this;
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.rgb(14, 17, 22));
@@ -39,7 +42,9 @@ public class MainActivity extends Activity {
         web.addJavascriptInterface(new Object() {
             @android.webkit.JavascriptInterface public void menu() {
                 runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
-                        .setItems(new String[]{"Setup", "Wi-Fi access"}, (d, i) -> { if (i == 0) setup(); else wifi(); })
+                        .setItems(new String[]{"Setup", "Wi-Fi access", "Auto-close"}, (d, i) -> {
+                            if (i == 0) setup(); else if (i == 1) wifi(); else autoClose();
+                        })
                         .show());
             }
         }, "Native");
@@ -59,6 +64,40 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         Notif.show(this, null);
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        visible = true;
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        visible = false;
+        App.it.core.touch();   // the idle time counts from when you leave
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (current == this) current = null;
+        super.onDestroy();
+    }
+
+    private void autoClose() {
+        int[] minutes = {1, 5, 15, 0};
+        String[] names = {"After 1 minute", "After 5 minutes", "After 15 minutes", "Never"};
+        int checked = 1;
+        for (int i = 0; i < minutes.length; i++) if (minutes[i] == App.it.idleMinutes()) checked = i;
+        new AlertDialog.Builder(this)
+                .setTitle("Close adbtune when idle")
+                .setSingleChoiceItems(names, checked, (d, i) -> {
+                    App.it.prefs().edit().putInt("idle", minutes[i]).apply();
+                    d.dismiss();
+                })
+                .setNegativeButton("Close", null)
+                .show();
     }
 
     @Override

@@ -31,7 +31,15 @@ final class Notif {
     static void show(Context c, String text) {
         if (text != null) last = text;   // the last result stays as the title
         int[] m = App.it.memory();
-        String ram = "Free RAM: " + m[0] + " of " + m[1] + " MB";
+        post(c, "Free RAM: " + m[0] + " of " + m[1] + " MB");
+    }
+
+    /** Left behind when the app closes itself. No RAM figure, because nothing would update it. */
+    static void asleep(Context c) {
+        post(c, "Closed to save RAM. Close all still works.");
+    }
+
+    private static void post(Context c, String ram) {
         String[] p = last == null ? new String[]{"adbtune"} : last.split("\\. |\n", 2);
         Notification.Action close = new Notification.Action.Builder(
                 Icon.createWithResource(c, R.drawable.ic_stat), "Close all apps",
