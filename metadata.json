@@ -1,0 +1,5 @@
+{
+  "name": "adbtune",
+  "description": "Screen resolution, app management, per-app performance tuning, and RAM control interface ported from adbtune for Android.",
+  "requestFramePermissions": []
+}

@@ -1,44 +1,43 @@
-# adbtune for Android
+# adbtune (React Web Rewrite)
 
-Your adbtune page as a phone app. No Termux, no Shizuku.
+A React + TypeScript + Vite rewrite of **adbtune for Android**, preserving the original dark UI, layout, controls, and core tuning logic.
 
-## Build the APK (on your PC)
-1. Unzip. On github.com create a **Private** repository.
-2. "uploading an existing file": drag in everything *inside* the adbtune-android folder, then Commit.
-3. Check that `.github/workflows/build.yml` is there. If not: Add file > Create new file,
-   type that path as the name and paste the file's contents.
-4. Open the **Actions** tab and wait for "Build APK" (a few minutes).
-5. Open the finished run, download **adbtune-apk**, unzip, install `app-debug.apk`.
+## Features
 
-## Set up (phone, once)
-1. Close any Termux server (it uses port 8765).
-2. Developer options > Wireless debugging: turn on.
-3. Open adbtune > ☰ > Setup > Pair. Open "Pair device with pairing code", pull down
-   notifications, tap "Enter code" on "Pair adbtune", type the 6 digits.
-4. ☰ > Setup > Notification access: allow adbtune.
-5. Allow auto-start and set battery use to unrestricted.
-6. Developer options > turn on **Disable adb authorization timeout**.
+- **Screen Resolution**
+  - Aspect ratio picker (`Default`, `16:9`–`5:4`) with Horizontal toggle and exact dimension/DPI math
+  - Resolution slider (`320p` to computed max) and preset selector
+  - Saved screen profiles (persisted in `localStorage`)
+  - 15-second confirmation window with automatic rollback (`Keep` / `Undo`)
+  - Advanced settings: display density (`120`–`640` DPI) and animation speed (`0`–`2×`)
+- **Apps**
+  - Searchable installed app list with system-app toggle, active/disabled badges, and `A–Z` / `Last used` sorting with remember prompt
+  - Per-app detail dialog: Open, Force stop, Disable/Enable, Render scale & FPS cap overrides, Limit/Allow background, Compile for speed / Undo compile
+- **RAM**
+  - Live available/total RAM readout and battery line
+  - Running apps multi-select list (automatically excludes protected system and kept apps)
+  - Close selected, Close all, Keep selected, Save as list, Refresh
+  - Kept app chips (click to unkeep) and saved lists (`Select`, `Close`, `Delete`)
+- **Section Reordering & Menu**
+  - Drag-and-drop card arrangement saved to `localStorage`
+  - Menu dialogs: **Setup**, **Pair** (6-digit code validation), **Wi-Fi access** toggle, **Auto-close** timer selection, and rolling **Log** viewer (`Copy` / `Clear`)
 
-## Mobile data
-While on Wi-Fi, run `adb tcpip 5555` (for example from LADB). That opens ADB on port 5555 of
-the phone itself, so adbtune connects to `127.0.0.1:5555` — the phone's own loopback, which
-works with or without Wi-Fi or mobile data. The phone's mobile-data IP is behind the carrier's
-NAT, so a PC cannot reach it; adbtune does not need the PC to. Tap **Allow** on the phone the
-first time. After a reboot, run `adb tcpip 5555` again. On Wi-Fi, adbtune still tries port
-5555 first, then falls back to Wireless debugging (TLS).
+## Development
 
-## PC access
-☰ > Wi-Fi access > Turn on. Address is shown there. No password; turn it off when not used.
+```bash
+npm install
+npm run dev
+```
 
-## Auto-close
-After 5 idle minutes adbtune resets its process so RAM drops back down. It keeps a foreground
-service, so Android starts it again immediately and the notification (with free RAM), the
-Close all button, the web page and the PC login cookie keep working. Change the time or pick Never under ☰ > Auto-close.
+Runs on `http://0.0.0.0:3000`.
 
-## Notes
-- Close all spares the app on screen, the keyboard, launcher, dialer, SMS, accessibility
-  services and kept apps.
-- The notification shows the last result and current free RAM; Close all updates it and the
-  open web page automatically.
-- Kept apps and saved lists start empty.
-- `app/debug.keystore` signs the builds. Keep the repository private.
+## Build & Type Check
+
+```bash
+npm run lint
+npm run build
+```
+
+## Notes on Browser Runtime
+
+Because web browsers cannot connect directly to an Android device's local ADB daemon (`127.0.0.1:5555` / Wireless debugging TLS mDNS) or invoke `PackageManager`, `UsageStatsManager`, or `NotificationListenerService`, this rewrite includes a self-contained client-side simulation engine (`src/lib/adbtuneCore.ts`) seeded with sample device data (`src/lib/adbtuneSeed.ts`) and persisted in `localStorage`. All UI calculations, validation rules, confirmation timers, and state transitions mirror the original Java implementation.
