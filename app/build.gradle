@@ -10,8 +10,8 @@ android {
         applicationId 'com.henry.adbtune'
         minSdk 30
         targetSdk 34
-        versionCode 9
-        versionName '1.4.4'
+        versionCode 10
+        versionName '1.4.5'
         ndk { abiFilters 'armeabi-v7a', 'arm64-v8a' }
     }
 

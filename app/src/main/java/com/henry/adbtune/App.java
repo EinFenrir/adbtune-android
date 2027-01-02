@@ -70,7 +70,7 @@ public class App extends Application implements Core.Host {
             AppLog.e("UNCAUGHT on thread " + t.getName(), e);
             if (prev != null) prev.uncaughtException(t, e);
         });
-        AppLog.i("App.onCreate v1.4.4 pid=" + android.os.Process.myPid()
+        AppLog.i("App.onCreate v1.4.5 pid=" + android.os.Process.myPid()
                 + " sdk=" + Build.VERSION.SDK_INT + " " + selfMemSummary());
 
         try {

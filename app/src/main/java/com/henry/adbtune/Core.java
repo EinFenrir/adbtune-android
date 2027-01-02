@@ -67,7 +67,7 @@ public class Core {
     private static final Set<String> CORE = new HashSet<>(Arrays.asList(
             "android", "com.android.systemui", "com.android.settings", "com.android.phone", "com.android.shell",
             "com.termux", "moe.shizuku.privileged.api", "com.rom1v.sndcpy", "com.android.deskclock",
-            "com.google.android.deskclock", "com.transsion.deskclock", "com.henry.adbtune"));
+            "com.google.android.deskclock", "com.transsion.deskclock", "com.transsion.camera", "com.henry.adbtune"));
 
     private final Host host;
     private final File dir;
@@ -745,10 +745,34 @@ public class Core {
         return new ArrayList<>(out);
     }
 
+    private Set<String> topResumed() {
+        Set<String> out = new HashSet<>();
+        Result r = host.sh(
+                "dumpsys activity activities 2>/dev/null | grep -E 'topResumedActivity|mResumedActivity|ResumedActivity' | head -n 5",
+                4);
+        if (r.code == 0 && r.out != null) {
+            Matcher m = Pattern.compile("\\s([A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+)/").matcher(r.out);
+            while (m.find()) {
+                String pkg = m.group(1);
+                if (isPkg(pkg)) out.add(pkg);
+            }
+        }
+        return out;
+    }
+
     static String closeScript(List<String> pkgs) {
+        return closeScript(pkgs, false);
+    }
+
+    static String closeScript(List<String> pkgs, boolean forceSelected) {
+        if (forceSelected) {
+            return "for p in " + String.join(" ", pkgs) + "; do "
+                    + "if cmd activity force-stop $p >/dev/null 2>&1; then echo closed $p; "
+                    + "else echo failed $p; fi; done";
+        }
         return "for p in " + String.join(" ", pkgs) + "; do s=; "
                 + "for i in $(pidof $p 2>/dev/null); do read -r a 2>/dev/null </proc/$i/oom_score_adj"
-                + " && [ -n \"$a\" ] && [ \"$a\" -lt 200 ] && s=$a; done; "
+                + " && [ -n \"$a\" ] && [ \"$a\" -le -700 ] && s=$a; done; "
                 + "if [ -n \"$s\" ]; then echo spared $p $s; "
                 + "elif cmd activity force-stop $p >/dev/null 2>&1; then echo closed $p; "
                 + "else echo failed $p; fi; done";
@@ -775,9 +799,13 @@ public class Core {
         } catch (IllegalStateException e) {
             return fail(e.getMessage());
         }
-        Set<String> keep = new HashSet<>(s.keep);
+        boolean forceSelected = items != null;
+        Set<String> keep = new HashSet<>(forceSelected ? protectedBase() : s.keep);
         synchronized (fileLock) { keep.addAll(kept()); }
-        if (items == null) {
+        if (!forceSelected) {
+            Set<String> top = topResumed();
+            if (!top.isEmpty()) host.log("Core.close: on-screen " + top);
+            keep.addAll(top);
             items = new ArrayList<>();
             for (App a : running(s.active, keep, host.packages())) items.add(a.pkg);
         }
@@ -802,12 +830,12 @@ public class Core {
                 } else batchFailed.add(w[1]);
             };
             int cap = Math.max(15, batch.size() * 4);
-            Result br = host.sh(closeScript(batch), cap, 5, 0, onLine);
+            Result br = host.sh(closeScript(batch, forceSelected), cap, 5, 0, onLine);
             if (!unanswered.isEmpty()) {
                 host.log("Core.close: batch incomplete (" + unanswered.size()
                         + " unanswered), retrying remaining; rc=" + br.code + " out=" + br.out);
                 List<String> retry = new ArrayList<>(unanswered);
-                br = host.sh(closeScript(retry), Math.max(12, retry.size() * 4), 5, 0, onLine);
+                br = host.sh(closeScript(retry, forceSelected), Math.max(12, retry.size() * 4), 5, 0, onLine);
             }
             closed += batchClosed.get();
             failed.addAll(batchFailed);
