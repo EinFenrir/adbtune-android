@@ -4,9 +4,12 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
@@ -29,6 +32,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         current = this;
+        AppLog.d("MainActivity.onCreate");
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.rgb(14, 17, 22));
@@ -42,8 +46,11 @@ public class MainActivity extends Activity {
         web.addJavascriptInterface(new Object() {
             @android.webkit.JavascriptInterface public void menu() {
                 runOnUiThread(() -> new AlertDialog.Builder(MainActivity.this)
-                        .setItems(new String[]{"Setup", "Wi-Fi access", "Auto-close"}, (d, i) -> {
-                            if (i == 0) setup(); else if (i == 1) wifi(); else autoClose();
+                        .setItems(new String[]{"Setup", "Wi-Fi access", "Auto-close", "Log"}, (d, i) -> {
+                            if (i == 0) setup();
+                            else if (i == 1) wifi();
+                            else if (i == 2) autoClose();
+                            else showLog();
                         })
                         .show());
             }
@@ -77,10 +84,12 @@ public class MainActivity extends Activity {
         super.onStop();
         visible = false;
         App.it.core.touch();   // the idle time counts from when you leave
+        AppLog.d("MainActivity.onStop");
     }
 
     @Override
     protected void onDestroy() {
+        AppLog.d("MainActivity.onDestroy");
         if (current == this) current = null;
         if (web != null) {
             web.destroy();
@@ -98,8 +107,39 @@ public class MainActivity extends Activity {
                 .setTitle("Auto-close when idle")
                 .setSingleChoiceItems(names, checked, (d, i) -> {
                     App.it.prefs().edit().putInt("idle", minutes[i]).apply();
+                    AppLog.i("Auto-close set to " + minutes[i] + "m");
                     d.dismiss();
                 })
+                .show();
+    }
+
+    private void showLog() {
+        String text = AppLog.tail(16000);
+        ScrollView sv = new ScrollView(this);
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTypeface(Typeface.MONOSPACE);
+        tv.setTextSize(11);
+        tv.setTextColor(Color.rgb(220, 226, 236));
+        tv.setPadding(24, 20, 24, 20);
+        tv.setTextIsSelectable(true);
+        sv.addView(tv);
+        sv.post(() -> sv.fullScroll(ScrollView.FOCUS_DOWN));
+        new AlertDialog.Builder(this)
+                .setTitle("adbtune log (v1.4.1)")
+                .setView(sv)
+                .setPositiveButton("Copy", (d, w) -> {
+                    ClipboardManager cm = getSystemService(ClipboardManager.class);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("adbtune log", text));
+                        Toast.makeText(this, "Copied log", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNeutralButton("Clear", (d, w) -> {
+                    AppLog.clear();
+                    Toast.makeText(this, "Log cleared", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("Close", null)
                 .show();
     }
 
@@ -108,6 +148,7 @@ public class MainActivity extends Activity {
         super.onResume();
         App.it.core.touch();
         Notif.show(this, null);
+        Listener.requestRebindIfEnabled(this);
         Keep.start(this);
         App.it.connect();
         if (App.it.web == null) load();
@@ -127,10 +168,12 @@ public class MainActivity extends Activity {
 
     private void setup() {
         boolean granted = checkSelfPermission(Manifest.permission.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED;
+        String err = App.it.adb.lastError();
+        String status = App.it.adb.isConnected() ? "Connected." : ("Not connected." + (err.isEmpty() ? "" : "\n" + err));
         new AlertDialog.Builder(this)
                 .setTitle("Setup")
-                .setMessage((App.it.adb.isConnected() ? "Connected." : "Not connected.")
-                        + (granted ? " Paired." : "")
+                .setMessage(status
+                        + (granted ? "\nPaired." : "")
                         + "\n\nPair: tap Pair, then type the code from Wireless debugging into the notification."
                         + "\nMobile data: run adb tcpip 5555 (e.g. in LADB) first, then tap Allow once.")
                 .setPositiveButton("Pair", (d, w) -> {

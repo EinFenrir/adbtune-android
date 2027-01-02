@@ -12,6 +12,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.os.BatteryManager;
@@ -30,10 +31,14 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.*;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.security.SecureRandom;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class App extends Application implements Core.Host {
     static final int PORT = 8765;
@@ -42,34 +47,54 @@ public class App extends Application implements Core.Host {
     final ExecutorService background = Executors.newSingleThreadExecutor();
     /** Actions (Close all, pairing) never wait behind a slow connection attempt. */
     final ExecutorService actions = Executors.newCachedThreadPool();
-    private final java.util.concurrent.atomic.AtomicBoolean connecting = new java.util.concurrent.atomic.AtomicBoolean();
+    private final AtomicBoolean connecting = new AtomicBoolean();
     Adb adb;
     Core core;
     Web web;
     String webError;
-    private final Map<String, String> labels = new HashMap<>();
-    private final Set<String> launchable = new HashSet<>();
+    private final Map<String, String> labels = new ConcurrentHashMap<>();
+    private final Map<String, Long> labelVersions = new ConcurrentHashMap<>();
+    private volatile Set<String> launchable = Collections.emptySet();
+    private final Object labelDiskLock = new Object();
+    private volatile boolean labelCacheLoaded;
 
     @Override
     public void onCreate() {
         super.onCreate();
         it = this;
+        AppLog.init(this);
+        Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            AppLog.e("UNCAUGHT on thread " + t.getName(), e);
+            if (prev != null) prev.uncaughtException(t, e);
+        });
+        AppLog.i("App.onCreate v1.4.1 pid=" + android.os.Process.myPid() + " sdk=" + Build.VERSION.SDK_INT);
+
         try {
             adb = new Adb(this);
             core = new Core(this, getFilesDir());
             adb.onConnected = core::restoreLeftover;
         } catch (Exception e) {
+            AppLog.e("App.onCreate init failed", e);
             throw new IllegalStateException(e);
         }
         core.touch();
         startWeb();
         Notif.show(this, null);
+        // Ensure foreground service and ADB reconnect even if Listener.onListenerConnected lags or was skipped.
+        Listener.requestRebindIfEnabled(this);
+        Keep.start(this);
+        connect();
+
         // Every 10 s: reset the process if it has been idle, otherwise refresh free RAM while the screen is on.
         Handler h = new Handler(Looper.getMainLooper());
         h.postDelayed(new Runnable() {
             @Override public void run() {
                 if (idle()) closeSelf();
-                else if (getSystemService(PowerManager.class).isInteractive()) Notif.show(App.this, null);
+                else {
+                    PowerManager pm = getSystemService(PowerManager.class);
+                    if (pm != null && pm.isInteractive()) Notif.show(App.this, null);
+                }
                 h.postDelayed(this, 10000);
             }
         }, 10000);
@@ -95,15 +120,23 @@ public class App extends Application implements Core.Host {
                 new Intent(this, Receiver.class).setAction(Receiver.REPOST),
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         AlarmManager am = getSystemService(AlarmManager.class);
-        long when = System.currentTimeMillis() + 2000;
-        try {
-            if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms())
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, again);
-            else am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, again);
-        } catch (SecurityException e) {
-            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, again);
+        long when = SystemClock.elapsedRealtime() + 2000L;
+        String mode = "none";
+        if (am != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms()) {
+                    am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, when, again);
+                    mode = "inexact";
+                } else {
+                    am.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, when, again);
+                    mode = "exact";
+                }
+            } catch (SecurityException e) {
+                am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, when, again);
+                mode = "inexact-sec";
+            }
         }
-        // The sticky foreground service brings the process straight back.
+        AppLog.i("closeSelf: idle=" + idleMinutes() + "m alarm=" + mode + " killing pid=" + android.os.Process.myPid());
         android.os.Process.killProcess(android.os.Process.myPid());
     }
 
@@ -124,17 +157,23 @@ public class App extends Application implements Core.Host {
     }
 
     synchronized void startWeb() {
-        if (web != null) web.stop();
-        web = null;
+        if (web != null) {
+            web.stop();
+            web = null;
+        }
+        boolean wifi = prefs().getBoolean("wifi", false);
         try (InputStream in = getAssets().open("page.html")) {
             ByteArrayOutputStream page = new ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
             while ((n = in.read(buf)) != -1) page.write(buf, 0, n);
-            web = new Web(core, page.toString("UTF-8"), token(), prefs().getBoolean("wifi", false) ? "on" : null, PORT);
+            web = new Web(core, page.toString("UTF-8"), token(), wifi ? "on" : null, PORT);
+            web.setLogger(AppLog::d);
             webError = null;
+            AppLog.i("startWeb: listening on " + (wifi ? "0.0.0.0" : "127.0.0.1") + ":" + PORT);
         } catch (IOException e) {
             webError = "Port " + PORT + " is busy. Close the old adbtune in Termux, then reopen this app.";
+            AppLog.e("startWeb failed on port " + PORT, e);
         }
     }
 
@@ -144,8 +183,15 @@ public class App extends Application implements Core.Host {
         background.execute(() -> {
             try {
                 adb.retryNow();
-                if (adb.ensure() == null && !usageGranted())
-                    adb.sh("appops set " + getPackageName() + " GET_USAGE_STATS allow", 30);
+                String err = adb.ensure();
+                if (err == null && !usageGranted()) {
+                    Core.Result r = adb.sh("appops set " + getPackageName() + " GET_USAGE_STATS allow", 30);
+                    AppLog.i("connect: granted GET_USAGE_STATS rc=" + r.code);
+                } else if (err != null) {
+                    AppLog.d("connect: " + err);
+                }
+            } catch (Throwable e) {
+                AppLog.e("connect failed", e);
             } finally {
                 connecting.set(false);
             }
@@ -170,21 +216,79 @@ public class App extends Application implements Core.Host {
                 + "cmd deviceidle whitelist +" + me;
         if (Build.VERSION.SDK_INT >= 33) cmd += "; pm grant " + me + " android.permission.POST_NOTIFICATIONS";
         Core.Result r = adb.sh(cmd, 30);
+        AppLog.i("grantAll rc=" + r.code + " out=" + r.out);
         Notif.show(this, null);
         if (checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED)
             return "The phone refused the extra permission. " + r.out;
         return null;
     }
 
+    // ---- persistent app label cache (avoids slow loadLabel() burst after every auto-close restart)
+
+    private File labelCacheFile() { return new File(getFilesDir(), "labels.cache"); }
+
+    private void loadLabelCache() {
+        if (labelCacheLoaded) return;
+        synchronized (labelDiskLock) {
+            if (labelCacheLoaded) return;
+            File f = labelCacheFile();
+            if (f.exists()) {
+                try {
+                    for (String line : Files.readAllLines(f.toPath(), StandardCharsets.UTF_8)) {
+                        int t1 = line.indexOf('\t');
+                        int t2 = t1 >= 0 ? line.indexOf('\t', t1 + 1) : -1;
+                        if (t1 > 0 && t2 > t1) {
+                            String pkg = line.substring(0, t1);
+                            long ver = Long.parseLong(line.substring(t1 + 1, t2));
+                            String name = line.substring(t2 + 1);
+                            if (!name.isEmpty()) {
+                                labels.put(pkg, name);
+                                labelVersions.put(pkg, ver);
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    AppLog.w("loadLabelCache failed: " + e.getMessage());
+                }
+            }
+            labelCacheLoaded = true;
+        }
+    }
+
+    private void saveLabelCache() {
+        synchronized (labelDiskLock) {
+            StringBuilder sb = new StringBuilder();
+            for (Map.Entry<String, String> e : labels.entrySet()) {
+                Long ver = labelVersions.get(e.getKey());
+                if (ver == null) continue;
+                String clean = e.getValue().replace('\t', ' ').replace('\n', ' ').replace('\r', ' ');
+                sb.append(e.getKey()).append('\t').append(ver).append('\t').append(clean).append('\n');
+            }
+            try {
+                Files.write(labelCacheFile().toPath(), sb.toString().getBytes(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                AppLog.w("saveLabelCache failed: " + e.getMessage());
+            }
+        }
+    }
+
     // ---- Core.Host
+
+    @Override public void log(String message) { AppLog.d(message); }
 
     @Override
     public Map<String, Long> lastUsed() {
         Map<String, Long> out = new HashMap<>();
         long now = System.currentTimeMillis();
-        for (android.app.usage.UsageStats u : getSystemService(UsageStatsManager.class)
-                .queryAndAggregateUsageStats(now - 90L * 86400000, now).values())
-            out.put(u.getPackageName(), u.getLastTimeUsed());
+        UsageStatsManager usm = getSystemService(UsageStatsManager.class);
+        if (usm == null) return out;
+        try {
+            for (android.app.usage.UsageStats u : usm
+                    .queryAndAggregateUsageStats(now - 90L * 86400000, now).values())
+                out.put(u.getPackageName(), u.getLastTimeUsed());
+        } catch (RuntimeException e) {
+            AppLog.w("lastUsed failed: " + e.getMessage());
+        }
         return out;
     }
 
@@ -193,8 +297,10 @@ public class App extends Application implements Core.Host {
         Set<String> out = new HashSet<>();
         long now = System.currentTimeMillis();
         try {
+            UsageStatsManager usm = getSystemService(UsageStatsManager.class);
+            if (usm == null) return out;
             // A full day covers apps left open on screen for a long time.
-            UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 24L * 3600000, now);
+            UsageEvents events = usm.queryEvents(now - 24L * 3600000, now);
             UsageEvents.Event event = new UsageEvents.Event();
             String last = null;
             while (events != null && events.getNextEvent(event))
@@ -268,23 +374,43 @@ public class App extends Application implements Core.Host {
 
     @Override public List<Core.App> packages() { return installed(false); }
 
-    private synchronized List<Core.App> installed(boolean names) {
+    private List<Core.App> installed(boolean names) {
+        long t0 = SystemClock.elapsedRealtime();
         PackageManager pm = getPackageManager();
-        if (launchable.isEmpty()) {
+        if (names) loadLabelCache();
+        Set<String> lnch = launchable;
+        if (lnch.isEmpty()) {
+            Set<String> found = new HashSet<>();
             Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
             for (ResolveInfo r : pm.queryIntentActivities(launcher, PackageManager.MATCH_DISABLED_COMPONENTS))
-                launchable.add(r.activityInfo.packageName);
+                if (r.activityInfo != null) found.add(r.activityInfo.packageName);
+            launchable = lnch = found;
         }
         List<Core.App> out = new ArrayList<>();
-        for (ApplicationInfo a : pm.getInstalledApplications(0)) {
-            String name = labels.get(a.packageName);
-            if (name == null && !names) name = a.packageName;
-            if (name == null) {
-                name = String.valueOf(a.loadLabel(pm)).trim();
-                labels.put(a.packageName, name);
+        boolean dirty = false;
+        for (PackageInfo pi : pm.getInstalledPackages(0)) {
+            ApplicationInfo a = pi.applicationInfo;
+            if (a == null) continue;
+            String pkg = a.packageName;
+            String name = labels.get(pkg);
+            if (!names) {
+                if (name == null) name = pkg;
+            } else {
+                long updated = pi.lastUpdateTime;
+                Long cachedVer = labelVersions.get(pkg);
+                if (name == null || cachedVer == null || cachedVer != updated) {
+                    name = String.valueOf(a.loadLabel(pm)).trim();
+                    labels.put(pkg, name);
+                    labelVersions.put(pkg, updated);
+                    dirty = true;
+                }
             }
-            out.add(new Core.App(a.packageName, name, (a.flags & ApplicationInfo.FLAG_SYSTEM) == 0, !a.enabled,
-                    (a.flags & ApplicationInfo.FLAG_STOPPED) != 0, launchable.contains(a.packageName)));
+            out.add(new Core.App(pkg, name, (a.flags & ApplicationInfo.FLAG_SYSTEM) == 0, !a.enabled,
+                    (a.flags & ApplicationInfo.FLAG_STOPPED) != 0, lnch.contains(pkg)));
+        }
+        if (dirty) {
+            actions.execute(this::saveLabelCache);
+            AppLog.d("installed(names=true): refreshed labels in " + (SystemClock.elapsedRealtime() - t0) + "ms");
         }
         return out;
     }
@@ -296,10 +422,12 @@ public class App extends Application implements Core.Host {
             String line;
             while ((line = r.readLine()) != null) {
                 String[] p = line.split("\\s+");
-                if (p[0].equals("MemAvailable:")) available = Integer.parseInt(p[1]) / 1024;
-                if (p[0].equals("MemTotal:")) total = Integer.parseInt(p[1]) / 1024;
+                if (p.length >= 2) {
+                    if (p[0].equals("MemAvailable:")) available = Integer.parseInt(p[1]) / 1024;
+                    if (p[0].equals("MemTotal:")) total = Integer.parseInt(p[1]) / 1024;
+                }
             }
-        } catch (IOException ignored) {
+        } catch (IOException | NumberFormatException ignored) {
         }
         return new int[]{available, total};
     }
@@ -310,7 +438,7 @@ public class App extends Application implements Core.Host {
         Intent b = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
         if (b == null) return out;
         int level = b.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), scale = b.getIntExtra(BatteryManager.EXTRA_SCALE, 100);
-        if (level >= 0) out.put("level", level * 100 / scale);
+        if (level >= 0 && scale > 0) out.put("level", level * 100 / scale);
         out.put("temp", b.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10.0);
         out.put("voltage", Math.round(b.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) / 10.0) / 100.0);
         String[] names = {"Unknown", "Unknown", "Charging", "Discharging", "Not charging", "Full"};

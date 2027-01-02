@@ -7,7 +7,10 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.widget.Toast;
+
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class Receiver extends BroadcastReceiver {
     static final String CLOSE_ALL = "com.henry.adbtune.CLOSE_ALL";
@@ -16,34 +19,49 @@ public class Receiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(Context context, Intent intent) {
+        String action = intent == null ? "null" : String.valueOf(intent.getAction());
         App app = App.it;
+        if (app == null) {
+            AppLog.w("Receiver.onReceive(" + action + "): App.it is null");
+            return;
+        }
+        AppLog.d("Receiver.onReceive action=" + action);
         Keep.start(app);
-        String action = String.valueOf(intent.getAction());
         switch (action) {
             case CLOSE_ALL: {
                 app.core.begin();
-                Notif.show(app, "Closing apps…");
+                Notif.show(app, "Closing apps\u2026");
                 PendingResult pending = goAsync();
+                AtomicBoolean finished = new AtomicBoolean(false);
+                long t0 = SystemClock.elapsedRealtime();
                 app.actions.execute(() -> {
                     String result;
                     try {
                         app.adb.retryNow();
                         Core.Result r = app.core.close(null);
-                        if (r.code != 0) {   // the old connection may have died (e.g. Wi-Fi went away)
+                        long elapsed = SystemClock.elapsedRealtime() - t0;
+                        // Only retry quickly on a connection error, never run a full 60s close loop twice inside goAsync.
+                        if (r.code != 0 && elapsed < 8000L
+                                && (r.out.contains("Not connected") || r.out.contains("connection dropped"))) {
+                            AppLog.w("Receiver.CLOSE_ALL: quick retry after " + elapsed + "ms: " + r.out);
                             app.adb.retryNow();
                             r = app.core.close(null);
                         }
                         result = r.out;
                     } catch (Throwable e) {
+                        AppLog.e("Receiver.CLOSE_ALL failed", e);
                         result = "Failed: " + e.getMessage();
+                    } finally {
+                        app.core.end();
                     }
                     Notif.show(app, result);
-                    // A toast shows one or two lines, so use only the summary line.
                     String summary = result.split("\n", 2)[0];
                     new Handler(Looper.getMainLooper()).post(() -> {
-                        Toast.makeText(app, summary, Toast.LENGTH_LONG).show();
-                        app.core.end();
-                        pending.finish();
+                        try {
+                            Toast.makeText(app, summary, Toast.LENGTH_LONG).show();
+                        } finally {
+                            if (finished.compareAndSet(false, true)) pending.finish();
+                        }
                     });
                 });
                 break;
@@ -55,10 +73,12 @@ public class Receiver extends BroadcastReceiver {
                 break;
             }
             case REPOST:
+                Listener.requestRebindIfEnabled(app);
                 Notif.show(app, null);
                 app.connect();
                 break;
             default:   // boot finished, or the app was updated
+                Listener.requestRebindIfEnabled(app);
                 Notif.show(app, null);
                 app.connect();
         }

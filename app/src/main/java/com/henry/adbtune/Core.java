@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -46,11 +47,14 @@ public class Core {
         default List<App> packages() { return apps(); }
         /** Milliseconds, including time the phone slept. */
         default long clock() { return System.nanoTime() / 1_000_000; }
+        /** Optional log hook. */
+        default void log(String message) {}
     }
 
     public static final int UNDO_SECONDS = 15, MIN_SHORT = 320;
     private static final int BATCH = 25;
     private static final double MAX_RATIO = 2.4;
+    private static final long LEFTOVER_UNDO_TTL_MS = 120_000L;
     private static final Pattern PKG = Pattern.compile("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)*$");
     private static final Pattern LIST_NAME = Pattern.compile("^[A-Za-z0-9_-]+$");
     private static final Pattern BAD = Pattern.compile("^(Error|Failure)|Exception|Unknown command", Pattern.MULTILINE);
@@ -61,15 +65,20 @@ public class Core {
 
     private final Host host;
     private final File dir;
+    // Separate locks so screen Keep/Undo, file lists, and idle checks never wait behind slow ADB calls.
+    private final Object screenLock = new Object();
+    private final Object fileLock = new Object();
+    private final Object use = new Object();
+    private final AtomicBoolean screenChanging = new AtomicBoolean(false);
+    private final AtomicBoolean closingFlag = new AtomicBoolean(false);
+
     private Timer timer;
     private volatile String pendingUndo;
     private long pendingUntil;
-    // Idle tracking has its own lock, so the main thread never waits behind a slow command.
-    private final Object use = new Object();
+    private long undoSeq;
     private long lastUse;
     private int working;
     private volatile int ramVersion;
-    private volatile boolean ramClosing;
 
     /** Goes up after RAM is closed, so open pages know to refresh the list. */
     public int ramVersion() { return ramVersion; }
@@ -78,7 +87,7 @@ public class Core {
     public JSONObject ramStatus() throws JSONException {
         int[] mem = host.memory();
         return new JSONObject().put("available", mem[0]).put("total", mem[1])
-                .put("version", ramVersion).put("closing", ramClosing);
+                .put("version", ramVersion).put("closing", closingFlag.get());
     }
 
     public Core(Host host, File dir) {
@@ -99,8 +108,11 @@ public class Core {
     public void end() { synchronized (use) { working--; lastUse = host.clock(); } }
 
     public boolean idle(long millis) {
+        boolean hasUndo;
+        synchronized (screenLock) { hasUndo = pendingUndo != null; }
         synchronized (use) {
-            return working == 0 && pendingUndo == null && host.clock() - lastUse >= millis;
+            return working == 0 && !hasUndo && !screenChanging.get() && !closingFlag.get()
+                    && host.clock() - lastUse >= millis;
         }
     }
 
@@ -109,6 +121,11 @@ public class Core {
     private static Result ok(String s) { return new Result(0, s); }
 
     private static Result fail(String s) { return new Result(1, s); }
+
+    private static boolean isPreExecConnectionError(String out) {
+        return out != null && (out.startsWith("Not connected") || out.startsWith("Tap Allow")
+                || out.startsWith("ADB is busy"));
+    }
 
     private static String find(String regex, String text) {
         Matcher m = Pattern.compile(regex, Pattern.MULTILINE).matcher(text);
@@ -162,10 +179,6 @@ public class Core {
         return keep;
     }
 
-    /**
-     * Protected apps, the app on screen and (optionally) the processes that are actually running.
-     * Protected apps and the foreground app come straight from Android; the only shell call is one ps.
-     */
     private Snap snap(boolean active) {
         Snap s = new Snap();
         s.keep.addAll(protectedNow());
@@ -222,14 +235,14 @@ public class Core {
     public JSONObject screenState() throws JSONException {
         Screen s = readScreen();
         long left;
-        synchronized (this) {
+        synchronized (screenLock) {
             left = pendingUndo == null ? 0 : Math.max(1, Math.round((pendingUntil - System.currentTimeMillis()) / 1000.0));
         }
         return new JSONObject().put("w", s.w).put("h", s.h).put("dpi", s.dpi).put("now", s.now)
                 .put("nowDpi", s.nowDpi).put("left", left).put("undoSeconds", UNDO_SECONDS).put("minShort", MIN_SHORT);
     }
 
-    private synchronized Result apply(int shortSide, double ratio, boolean wide) {
+    private Result apply(int shortSide, double ratio, boolean wide) {
         Screen s = readScreen();
         int sp = Math.min(s.w, s.h), lp = Math.max(s.w, s.h);
         if (ratio == 0) ratio = (double) lp / sp;
@@ -241,53 +254,180 @@ public class Core {
         int longSide = (int) (shortSide * ratio / 2 + 0.5) * 2;
         int dpi = (int) ((double) s.dpi * shortSide / sp + 0.5);
         String size = !wide && s.w < s.h ? shortSide + "x" + longSide : longSide + "x" + shortSide;
-
         return change(s, size, dpi);
     }
 
-    private synchronized Result change(Screen s, String size, int dpi) {
-        // While an earlier change is unconfirmed, keep its undo point.
-        if (pendingUndo == null) pendingUndo = s.undo;
-        writeLines(undoFile(), Collections.singletonList(pendingUndo));
-        if (timer != null) timer.cancel();
-        timer = new Timer(true);
-        pendingUntil = System.currentTimeMillis() + UNDO_SECONDS * 1000L;
-        timer.schedule(new TimerTask() {
-            @Override public void run() { undo(); }
-        }, UNDO_SECONDS * 1000L);
-
-        Result r = sh("wm size " + size + " && wm density " + dpi);
-        if (r.code != 0 || BAD.matcher(r.out).find()) {
-            undo();
-            return fail(r.out.isEmpty() ? "The phone rejected the new resolution." : r.out);
+    private Result change(Screen s, String size, int dpi) {
+        if (!screenChanging.compareAndSet(false, true)) {
+            return fail("Another screen change is already running. Wait a moment.");
         }
-        return ok(size + " at " + dpi + " DPI");
+        try {
+            final String undoCmd;
+            final long mySeq;
+            synchronized (screenLock) {
+                // While an earlier change is unconfirmed, keep its undo point.
+                undoCmd = pendingUndo != null ? pendingUndo : s.undo;
+                mySeq = ++undoSeq;
+                if (timer != null) {
+                    timer.cancel();
+                    timer = null;
+                }
+                writeLines(undoFile(), Arrays.asList(
+                        undoCmd,
+                        String.valueOf(System.currentTimeMillis()),
+                        s.now + ":" + s.nowDpi
+                ));
+            }
+            host.log("Core.change: applying " + size + " @" + dpi + " (undo=" + undoCmd + ", seq=" + mySeq + ")");
+            Result r = host.sh("wm size " + size + " && wm density " + dpi, 15);
+            if (r.code != 0 || BAD.matcher(r.out).find()) {
+                host.log("Core.change: apply failed rc=" + r.code + " out=" + r.out);
+                if (isPreExecConnectionError(r.out)) {
+                    // Never even reached the phone; do not leave a stale undo bomb on disk.
+                    synchronized (screenLock) {
+                        if (undoSeq == mySeq && pendingUndo == null) undoFile().delete();
+                    }
+                    return fail(r.out);
+                }
+                // Command may have partially run before failing/timing out; try to roll back cleanly.
+                Result ur = host.sh(undoCmd, 15);
+                synchronized (screenLock) {
+                    if (undoSeq == mySeq) {
+                        pendingUndo = null;
+                        if (ur.code == 0) undoFile().delete();
+                    }
+                }
+                host.log("Core.change: rollback rc=" + ur.code + " out=" + ur.out);
+                return fail(r.out.isEmpty() ? "The phone rejected the new resolution." : r.out);
+            }
+
+            // Start the 15-second Keep countdown AFTER wm finishes so slow calls do not eat the window.
+            synchronized (screenLock) {
+                if (undoSeq == mySeq) {
+                    pendingUndo = undoCmd;
+                    pendingUntil = System.currentTimeMillis() + UNDO_SECONDS * 1000L;
+                    timer = new Timer(true);
+                    timer.schedule(new TimerTask() {
+                        @Override public void run() {
+                            undoNow(mySeq);
+                        }
+                    }, UNDO_SECONDS * 1000L);
+                }
+            }
+            return ok(size + " at " + dpi + " DPI");
+        } finally {
+            screenChanging.set(false);
+        }
     }
 
-    private synchronized void forget() {
-        if (timer != null) timer.cancel();
-        timer = null;
-        pendingUndo = null;
-        undoFile().delete();
-    }
-
-    /** Changes back. Stays on disk if the phone can't be reached, and is retried on connect. */
-    public synchronized void undo() {
-        if (pendingUndo == null) return;
-        if (sh(pendingUndo).code == 0) {
-            forget();
-        } else {
-            if (timer != null) timer.cancel();
+    private void forget() {
+        synchronized (screenLock) {
+            undoSeq++;
+            if (timer != null) {
+                timer.cancel();
+                timer = null;
+            }
             pendingUndo = null;
+            undoFile().delete();
         }
+        host.log("Core.forget: resolution kept, undo cleared");
     }
 
-    /** Call after connecting: finishes an undo that was cut off by a crash or force stop. */
-    public synchronized void restoreLeftover() {
-        List<String> lines = readLines(undoFile());
-        if (pendingUndo == null && !lines.isEmpty()
-                && lines.get(0).matches("wm size (reset|\\d+x\\d+) && wm density (reset|\\d+)")
-                && sh(lines.get(0)).code == 0) undoFile().delete();
+    /** Changes back. Keeps undo.txt briefly (TTL-bounded) if offline so a quick reconnect finishes rollback. */
+    public void undo() {
+        undoNow(-1);
+    }
+
+    private Result undoNow(long expectedSeq) {
+        final String cmd;
+        final long activeSeq;
+        synchronized (screenLock) {
+            if (expectedSeq >= 0 && expectedSeq != undoSeq) return ok("Superseded.");
+            if (pendingUndo != null) {
+                cmd = pendingUndo;
+            } else {
+                List<String> lines = readLines(undoFile());
+                if (expectedSeq >= 0 || lines.isEmpty()
+                        || !lines.get(0).matches("wm size (reset|\\d+x\\d+) && wm density (reset|\\d+)")) {
+                    return ok("Nothing to undo.");
+                }
+                cmd = lines.get(0);
+            }
+            activeSeq = ++undoSeq;
+            if (timer != null) {
+                timer.cancel();
+                timer = null;
+            }
+        }
+        host.log("Core.undo: running " + cmd + " (expectedSeq=" + expectedSeq + ")");
+        Result r = host.sh(cmd, 15);
+        synchronized (screenLock) {
+            if (undoSeq == activeSeq) {
+                pendingUndo = null;
+                if (r.code == 0) undoFile().delete();
+            }
+        }
+        if (r.code == 0) {
+            host.log("Core.undo: ok");
+            return ok("Changed back.");
+        }
+        host.log("Core.undo: failed rc=" + r.code + " out=" + r.out);
+        return fail(r.out.isEmpty() ? "Could not change back." : r.out);
+    }
+
+    /** Call after connecting: finishes a recent leftover undo without randomly wiping the screen hours later. */
+    public void restoreLeftover() {
+        final String cmd;
+        final String prevNow;
+        synchronized (screenLock) {
+            if (pendingUndo != null || screenChanging.get()) return;
+            List<String> lines = readLines(undoFile());
+            if (lines.isEmpty()) return;
+            String line0 = lines.get(0).trim();
+            if (!line0.matches("wm size (reset|\\d+x\\d+) && wm density (reset|\\d+)")) {
+                undoFile().delete();
+                return;
+            }
+            if (lines.size() >= 2) {
+                try {
+                    long ageMs = System.currentTimeMillis() - Long.parseLong(lines.get(1).trim());
+                    if (ageMs > LEFTOVER_UNDO_TTL_MS || ageMs < 0) {
+                        host.log("Core.restoreLeftover: discarding stale undo.txt (age=" + (ageMs / 1000) + "s): " + line0);
+                        undoFile().delete();
+                        return;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            }
+            cmd = line0;
+            prevNow = lines.size() >= 3 ? lines.get(2).trim() : null;
+        }
+        // Skip resetting if the phone is already at the previous screen size and DPI.
+        if (prevNow != null) {
+            try {
+                Screen cur = readScreen();
+                if ((cur.now + ":" + cur.nowDpi).equals(prevNow)) {
+                    synchronized (screenLock) {
+                        if (pendingUndo == null && !screenChanging.get()) undoFile().delete();
+                    }
+                    host.log("Core.restoreLeftover: screen already at " + prevNow + ", cleared undo.txt");
+                    return;
+                }
+            } catch (IllegalStateException e) {
+                host.log("Core.restoreLeftover: could not verify current screen: " + e.getMessage());
+                return;
+            }
+        }
+        synchronized (screenLock) {
+            if (pendingUndo != null || screenChanging.get()) return;
+        }
+        host.log("Core.restoreLeftover: executing " + cmd);
+        if (host.sh(cmd, 15).code == 0) {
+            synchronized (screenLock) {
+                if (pendingUndo == null && !screenChanging.get()) undoFile().delete();
+            }
+            host.log("Core.restoreLeftover: reverted and cleared undo.txt");
+        }
     }
 
     private static double number(String value, double low, double high) {
@@ -325,22 +465,22 @@ public class Core {
                 forget();
                 return ok("Resolution kept.");
             case "screen_undo":
-                undo();
-                return ok("Changed back.");
+                return undoNow(-1);
             case "screen_reset": {
                 forget();
-                Result r = sh("wm size reset && wm density reset");
+                host.log("Core.screen_reset: resetting to default");
+                Result r = host.sh("wm size reset && wm density reset", 15);
                 return new Result(r.code, r.out.isEmpty() ? "Resolution and DPI reset to the phone's defaults." : r.out);
             }
             case "screen_density": {
                 int dpi = (int) number(value, 120, 640);
-                Result r = sh("wm density " + dpi);
+                Result r = host.sh("wm density " + dpi, 15);
                 return new Result(r.code, r.out.isEmpty() ? "Density set to " + dpi + " DPI." : r.out);
             }
             case "screen_anim": {
                 String t = fmt(number(value, 0, 2));
                 for (String key : new String[]{"window_animation_scale", "transition_animation_scale", "animator_duration_scale"}) {
-                    Result r = sh("settings put global " + key + " " + t);
+                    Result r = host.sh("settings put global " + key + " " + t, 15);
                     if (r.code != 0) return r;
                 }
                 return ok("Animation speed set to " + t + ".");
@@ -377,7 +517,7 @@ public class Core {
     public JSONObject gameInfo(String pkg) throws JSONException {
         if (!isPkg(pkg)) return new JSONObject().put("ok", false).put("error", "Bad package name.");
         boolean newer = host.sdk() >= 34;
-        Result r = sh(newer ? "cmd game list-configs " + pkg : "device_config get game_overlay " + pkg);
+        Result r = host.sh(newer ? "cmd game list-configs " + pkg : "device_config get game_overlay " + pkg, 15);
         if (r.code != 0) return new JSONObject().put("ok", false).put("error", r.out);
         String scale = null, fps = null;
         if (!r.out.contains("No intervention found")) {
@@ -427,7 +567,15 @@ public class Core {
         List<App> apps = new ArrayList<>(host.apps());
         apps.sort(Comparator.comparing((App a) -> a.name.toLowerCase(Locale.ROOT)).thenComparing(a -> a.pkg));
         Set<String> active = new HashSet<>();
-        for (String line : sh("ps -A -o NAME").out.split("\n")) active.add(line.trim().split(":")[0]);
+        Result ps = host.sh("ps -A -o NAME", 10);
+        if (ps.code == 0) {
+            for (String line : ps.out.split("\n")) {
+                String name = line.trim().split(":")[0];
+                if (name.indexOf('.') > 0 && isPkg(name)) active.add(name);
+            }
+        } else {
+            host.log("Core.listApps: ps failed: " + ps.out);
+        }
         Map<String, Long> used = host.lastUsed();
         JSONArray out = new JSONArray();
         for (App a : apps)
@@ -438,17 +586,20 @@ public class Core {
 
     private JSONArray listNames() {
         JSONArray out = new JSONArray();
-        String[] files = new File(dir, "lists").list();
-        if (files == null) return out;
-        Arrays.sort(files);
-        for (String f : files) {
-            if (!f.endsWith(".txt")) continue;
-            String name = f.substring(0, f.length() - 4);
-            List<String> pkgs = readLines(listFile(name));
-            try {
-                out.put(new JSONObject().put("name", name).put("count", pkgs.size()).put("pkgs", new JSONArray(pkgs)));
-            } catch (JSONException e) {
-                throw new IllegalStateException(e);
+        String[] files;
+        synchronized (fileLock) {
+            files = new File(dir, "lists").list();
+            if (files == null) return out;
+            Arrays.sort(files);
+            for (String f : files) {
+                if (!f.endsWith(".txt")) continue;
+                String name = f.substring(0, f.length() - 4);
+                List<String> pkgs = readLines(listFile(name));
+                try {
+                    out.put(new JSONObject().put("name", name).put("count", pkgs.size()).put("pkgs", new JSONArray(pkgs)));
+                } catch (JSONException e) {
+                    throw new IllegalStateException(e);
+                }
             }
         }
         return out;
@@ -456,7 +607,8 @@ public class Core {
 
     public JSONObject ramState() throws JSONException {
         Snap s = snap(true);
-        Set<String> kept = kept();
+        Set<String> kept;
+        synchronized (fileLock) { kept = kept(); }
         Set<String> keep = new HashSet<>(s.keep);
         keep.addAll(kept);
         List<App> apps = host.apps();
@@ -468,7 +620,7 @@ public class Core {
         int[] mem = host.memory();
         return new JSONObject().put("available", mem[0]).put("total", mem[1]).put("battery", host.battery())
                 .put("running", running).put("kept", keptOut).put("lists", listNames())
-                .put("version", ramVersion).put("closing", ramClosing);
+                .put("version", ramVersion).put("closing", closingFlag.get());
     }
 
     private static List<String> pkgList(JSONArray items) {
@@ -482,11 +634,6 @@ public class Core {
         return new ArrayList<>(out);
     }
 
-    /**
-     * One shell command that force stops a whole batch. Each app is checked first: a process Android
-     * ranks as foreground or visible (oom_score_adj below 200) is spared, so the app on screen is safe
-     * even if the foreground check above missed it.
-     */
     static String closeScript(List<String> pkgs) {
         return "for p in " + String.join(" ", pkgs) + "; do s=; "
                 + "for i in $(pidof $p 2>/dev/null); do read -r a 2>/dev/null </proc/$i/oom_score_adj"
@@ -498,11 +645,13 @@ public class Core {
 
     /** items == null closes everything that is running. */
     public Result close(List<String> items) {
-        ramClosing = true;
+        if (!closingFlag.compareAndSet(false, true)) {
+            return ok("Already closing apps\u2026");
+        }
         try {
             return closeNow(items);
         } finally {
-            ramClosing = false;
+            closingFlag.set(false);
             ramVersion++;
         }
     }
@@ -515,7 +664,7 @@ public class Core {
             return fail(e.getMessage());
         }
         Set<String> keep = new HashSet<>(s.keep);
-        keep.addAll(kept());
+        synchronized (fileLock) { keep.addAll(kept()); }
         if (items == null) {
             items = new ArrayList<>();
             for (App a : running(s.active, keep, host.packages())) items.add(a.pkg);
@@ -529,13 +678,15 @@ public class Core {
         for (int i = 0; i < closable.size(); i += BATCH) {
             List<String> batch = closable.subList(i, Math.min(i + BATCH, closable.size()));
             Set<String> unanswered = new LinkedHashSet<>(batch);
-            for (String line : host.sh(closeScript(batch), 20).out.split("\n")) {
+            Result br = host.sh(closeScript(batch), 25);
+            for (String line : br.out.split("\n")) {
                 String[] w = line.trim().split(" ");
                 if (w.length != 2 || !unanswered.remove(w[1])) continue;
                 if (w[0].equals("closed")) closed++;
                 else if (!w[0].equals("spared")) failed.add(w[1]);
             }
             if (!unanswered.isEmpty()) {   // the connection dropped, so the rest was not tried
+                host.log("Core.close: batch incomplete (" + unanswered.size() + " unanswered), rc=" + br.code + " out=" + br.out);
                 failed.addAll(unanswered);
                 failed.addAll(closable.subList(i + batch.size(), closable.size()));
                 break;
@@ -548,20 +699,20 @@ public class Core {
             Thread.currentThread().interrupt();
         }
         int after = host.memory()[0];
-        // The first line goes in the toast and notification title, so keep it short.
         String msg = closed > 0
-                ? "Freed " + Math.max(0, after - before) + " MB · closed " + closed + (closed == 1 ? " app" : " apps")
+                ? "Freed " + Math.max(0, after - before) + " MB \u00B7 closed " + closed + (closed == 1 ? " app" : " apps")
                 : "Could not close apps";
         if (!failed.isEmpty())
             msg += "\nFailed: " + String.join(", ", failed.subList(0, Math.min(5, failed.size())))
                     + (failed.size() > 5 ? " and " + (failed.size() - 5) + " more" : "");
+        host.log("Core.close: " + msg.replace('\n', ' '));
         return new Result(closed > 0 || failed.isEmpty() ? 0 : 1, msg);
     }
 
     private Result ramAction(String action, JSONObject data) {
         if (action.equals("ram_close"))
             return close(data.has("pkgs") ? pkgList(data.optJSONArray("pkgs")) : null);
-        synchronized (this) {
+        synchronized (fileLock) {
             String name = data.optString("name").trim(), pkg = data.optString("pkg");
             switch (action) {
                 case "ram_keep": {

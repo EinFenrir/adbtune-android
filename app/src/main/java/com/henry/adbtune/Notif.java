@@ -9,11 +9,15 @@ final class Notif {
     static final int MAIN = 1;
     private static final int PAIR = 2;
     static final String KEY_CODE = "code";
+    private static boolean channelsCreated;
 
     private static NotificationManager manager(Context c) {
         NotificationManager m = c.getSystemService(NotificationManager.class);
-        m.createNotificationChannel(new NotificationChannel("main", "adbtune", NotificationManager.IMPORTANCE_LOW));
-        m.createNotificationChannel(new NotificationChannel("pair", "Pairing", NotificationManager.IMPORTANCE_HIGH));
+        if (!channelsCreated) {
+            m.createNotificationChannel(new NotificationChannel("main", "adbtune", NotificationManager.IMPORTANCE_LOW));
+            m.createNotificationChannel(new NotificationChannel("pair", "Pairing", NotificationManager.IMPORTANCE_HIGH));
+            channelsCreated = true;
+        }
         return m;
     }
 
@@ -33,7 +37,6 @@ final class Notif {
             if (last == null && App.it != null) {
                 String saved = App.it.prefs().getString("last", null);
                 if (saved != null) {
-                    // Drop old extra lines (and the old Free RAM arrow line) from earlier versions.
                     int nl = saved.indexOf('\n');
                     if (nl >= 0) {
                         int failed = saved.indexOf("\nFailed:");
@@ -77,21 +80,29 @@ final class Notif {
 
     /** The last result survives a restart. */
     static void show(Context c, String text) {
-        manager(c).notify(MAIN, build(c, text));
+        try {
+            manager(c).notify(MAIN, build(c, text));
+        } catch (RuntimeException e) {
+            AppLog.w("Notif.show failed: " + e.getMessage());
+        }
     }
 
     /** A notification you can type the pairing code into without leaving Settings. */
     static void pairing(Context c, String text) {
-        RemoteInput input = new RemoteInput.Builder(KEY_CODE).setLabel("6-digit pairing code").build();
-        Notification.Action reply = new Notification.Action.Builder(
-                Icon.createWithResource(c, R.drawable.ic_stat), "Enter code",
-                action(c, Receiver.PAIR, PendingIntent.FLAG_MUTABLE)).addRemoteInput(input).build();
-        manager(c).notify(PAIR, new Notification.Builder(c, "pair")
-                .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("Pair adbtune")
-                .setContentText(text)
-                .setStyle(new Notification.BigTextStyle().bigText(text))
-                .addAction(reply)
-                .build());
+        try {
+            RemoteInput input = new RemoteInput.Builder(KEY_CODE).setLabel("6-digit pairing code").build();
+            Notification.Action reply = new Notification.Action.Builder(
+                    Icon.createWithResource(c, R.drawable.ic_stat), "Enter code",
+                    action(c, Receiver.PAIR, PendingIntent.FLAG_MUTABLE)).addRemoteInput(input).build();
+            manager(c).notify(PAIR, new Notification.Builder(c, "pair")
+                    .setSmallIcon(R.drawable.ic_stat)
+                    .setContentTitle("Pair adbtune")
+                    .setContentText(text)
+                    .setStyle(new Notification.BigTextStyle().bigText(text))
+                    .addAction(reply)
+                    .build());
+        } catch (RuntimeException e) {
+            AppLog.w("Notif.pairing failed: " + e.getMessage());
+        }
     }
 }

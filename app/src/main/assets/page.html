@@ -291,7 +291,7 @@ let state = null, ratio = 0, ratioName = 'Default', hz = false, editing = false;
 let sort = localStorage.getItem('adbtune.sort') || 'name';
 let busy = false, refreshing = false, apps = [], current = null, toastTimer = 0;
 let perfLoading = false, dlgBusy = false, appReq = 0;
-let ram = null, ramSelected = new Set(), ramBusy = false, ramLoaded = false;
+let ram = null, ramSelected = new Set(), ramBusy = false, ramLoaded = false, ramRetryAt = 0;
 let ramStatusClosing = false, ramVersion = -1, statusBusy = false, statusFailed = false;
 for (const id of ['resCard', 'appsCard', 'ramCard']) {
   const el = $(id);
@@ -306,25 +306,42 @@ for (const id of ['resCard', 'appsCard', 'ramCard']) {
 $('ramCard').addEventListener('toggle', () => {
   if ($('ramCard').open && ramLoaded && !ramBusy) loadRam();
 });
+function apiTimeoutMs(path, body) {
+  if (path === '/api/status') return 10000;
+  if (body && (body.action === 'compile' || body.action === 'compile_reset')) return 610000;
+  if (body) return 35000;
+  return 25000;
+}
 async function api(path, body) {
-  const r = await fetch(path, {
-    method: body ? 'POST' : 'GET',
-    cache: 'no-store',
-    body: body ? JSON.stringify(body) : undefined
-  });
-  if (r.status === 403) {
-    let retried = false;
-    try {
-      retried = sessionStorage.getItem('adbtune.retry') === '1';
-      sessionStorage.setItem('adbtune.retry', '1');
-    } catch (e) {}
-    if (!retried) { location.reload(); return new Promise(() => {}); }
-    throw new Error('Not allowed');
+  const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+  const ms = apiTimeoutMs(path, body);
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), ms) : 0;
+  try {
+    const r = await fetch(path, {
+      method: body ? 'POST' : 'GET',
+      cache: 'no-store',
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctrl ? ctrl.signal : undefined
+    });
+    if (r.status === 403) {
+      let retried = false;
+      try {
+        retried = sessionStorage.getItem('adbtune.retry') === '1';
+        sessionStorage.setItem('adbtune.retry', '1');
+      } catch (e) {}
+      if (!retried) { location.reload(); return new Promise(() => {}); }
+      throw new Error('Not allowed');
+    }
+    if (!r.ok) throw new Error('Request failed (' + r.status + ')');
+    const data = await r.json();
+    try { sessionStorage.removeItem('adbtune.retry'); } catch (e) {}
+    return data;
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('Timed out waiting for phone');
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  if (!r.ok) throw new Error('Request failed (' + r.status + ')');
-  const data = await r.json();
-  try { sessionStorage.removeItem('adbtune.retry'); } catch (e) {}
-  return data;
 }
 function showToast(text, ok) {
   const t = $('toast');
@@ -387,7 +404,6 @@ $('ratios').onchange = () => { [ratioName, ratio] = RATIOS.find(r => r[0] === $(
 $('hz').onchange = () => { hz = $('hz').checked; fillRatios(); syncSlider(); };
 $('presets').onchange = () => { if ($('presets').value) $('slider').value = $('presets').value; preview(); };
 function adoptCurrent(d) {
-  // Move the slider and ratio buttons to the resolution the phone is using now.
   const sp = Math.min(d.w, d.h);
   let startShort = sp, startName = 'Default', startRatio = 0;
   const m = /^(\d+)x(\d+)$/.exec(d.now);
@@ -403,7 +419,7 @@ function adoptCurrent(d) {
   ratio = startRatio;
   ratioName = startName;
   $('slider').min = 320;
-  $('slider').max = sp;      // set before value, or the browser clamps it
+  $('slider').max = sp;
   $('slider').value = startShort;
   fillRatios();
   syncSlider();
@@ -416,6 +432,10 @@ function initScreen(d) {
   }
   $('presets').replaceChildren(new Option('Choose a size…', ''), ...chips.map(s => new Option(s + 'p', s)));
   adoptCurrent(d);
+}
+function syncScreenBusy() {
+  for (const id of ['applyBtn', 'resetBtn', 'dpiBtn', 'animBtn']) $(id).disabled = busy;
+  for (const b of $('profiles').querySelectorAll('button')) b.disabled = busy;
 }
 async function refresh() {
   if (refreshing) return;
@@ -431,7 +451,6 @@ async function refresh() {
     if (first) {
       initScreen(state);
     } else if (!waiting) {
-      // Follow the phone again after Keep/Undo/auto-undo or a change made elsewhere.
       const changed = prev.now !== d.now || prev.nowDpi !== d.nowDpi;
       if (wasWaiting || changed) adoptCurrent(state);
     }
@@ -449,38 +468,52 @@ async function refresh() {
   } catch (e) {
     $('dot').className = 'dot bad';
     $('status').textContent = 'Not connected';
-    if (!state) $('physical').textContent = e.message;
+    if (!state) {
+      $('currentPill').textContent = 'Unavailable';
+      $('physical').textContent = e.message;
+    }
   } finally {
     refreshing = false;
   }
 }
-async function screenAction(action, value) {
-  if (busy) return;
-  busy = true;
+async function screenAction(action, value, label) {
+  const urgent = action === 'screen_keep' || action === 'screen_undo';
+  if (!urgent && busy) {
+    showToast('Still waiting on the previous screen change…', false);
+    return;
+  }
+  if (!urgent) {
+    busy = true;
+    syncScreenBusy();
+    if (label) showToast(label, true);
+  }
   try {
     const r = await api('/api/act', { action: action, value: value == null ? '' : String(value) });
     showToast(r.ok ? (r.output || 'Done.') : ('Failed: ' + (r.output || 'unknown error')), r.ok);
   } catch (e) {
     showToast(e.message, false);
   } finally {
-    busy = false;
+    if (!urgent) {
+      busy = false;
+      syncScreenBusy();
+    }
     await refresh();
     scheduleScreen();
   }
 }
 $('slider').addEventListener('input', preview);
-$('applyBtn').onclick = () => screenAction('screen_apply', $('slider').value + ':' + ratio + (hz ? ':h' : ''));
+$('applyBtn').onclick = () => screenAction('screen_apply', $('slider').value + ':' + ratio + (hz ? ':h' : ''), 'Applying resolution…');
 $('resetBtn').onclick = () => {
-  if (confirm("Reset to the phone's default resolution and DPI?")) screenAction('screen_reset');
+  if (confirm("Reset to the phone's default resolution and DPI?")) screenAction('screen_reset', '', 'Resetting screen…');
 };
 $('keepBtn').onclick = () => screenAction('screen_keep');
-$('undoBtn').onclick = () => screenAction('screen_undo');
+$('undoBtn').onclick = () => screenAction('screen_undo', '', 'Reverting resolution…');
 $('dpiBtn').onclick = () => {
   const v = $('dpi').value.trim();
   if (!/^\d+$/.test(v)) { showToast('Enter a DPI number from 120 to 640.', false); return; }
-  screenAction('screen_density', v);
+  screenAction('screen_density', v, 'Setting density…');
 };
-$('animBtn').onclick = () => screenAction('screen_anim', $('anim').value);
+$('animBtn').onclick = () => screenAction('screen_anim', $('anim').value, 'Setting animation speed…');
 
 async function loadApps() {
   try {
@@ -815,13 +848,15 @@ async function loadRam() {
     if (d.error) throw new Error(d.error);
     ram = d;
     ramLoaded = true;
+    ramRetryAt = 0;
     ramVersion = d.version != null ? d.version : ramVersion;
     ramStatusClosing = !!d.closing;
     const run = new Set((d.running || []).map(a => a.pkg));
     for (const p of [...ramSelected]) if (!run.has(p)) ramSelected.delete(p);
     renderRam();
   } catch (e) {
-    ramLoaded = true;
+    ramLoaded = false;
+    ramRetryAt = Date.now() + 10000;
     if (!ram) {
       $('ramPill').textContent = 'Not available';
       $('ramBig').textContent = 'Unavailable';
@@ -897,9 +932,9 @@ $('rememberYes').onclick = () => { localStorage.setItem('adbtune.sort', sort); $
 const profiles = () => JSON.parse(localStorage.getItem('adbtune.profiles') || '[]');
 function putProfiles(list) { localStorage.setItem('adbtune.profiles', JSON.stringify(list)); showProfiles(); }
 function showProfiles() {
-  const chip = (text, fn) => { const b = document.createElement('button'); b.textContent = text; b.onclick = fn; return b; };
+  const chip = (text, fn) => { const b = document.createElement('button'); b.textContent = text; b.disabled = busy; b.onclick = fn; return b; };
   $('profiles').replaceChildren(...profiles().flatMap((p, i) => [
-    chip(p.name, () => screenAction('screen_profile', p.size + ':' + p.dpi)),
+    chip(p.name, () => screenAction('screen_profile', p.size + ':' + p.dpi, 'Applying profile "' + p.name + '"…')),
     chip('×', () => { if (confirm('Delete profile "' + p.name + '"?')) putProfiles(profiles().filter((_, j) => j !== i)); })
   ]));
 }
@@ -971,7 +1006,7 @@ async function pollStatus() {
     const reconnected = statusFailed;
     statusFailed = false;
     ramStatusClosing = !!s.closing;
-    if (!ramLoaded || reconnected) {
+    if ((!ramLoaded && Date.now() >= ramRetryAt) || reconnected) {
       if (!ramBusy) await loadRam();
     } else if (s.closing) {
       $('ramPill').textContent = 'Closing…';
@@ -992,11 +1027,13 @@ async function pollStatus() {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { refresh(); scheduleScreen(); pollStatus(); }
 });
-setInterval(pollStatus, 2000);
-refresh();
-loadApps();
-loadRam();
-scheduleScreen();
+setInterval(pollStatus, 3000);
+(async () => {
+  await refresh();
+  loadApps();
+  loadRam();
+  scheduleScreen();
+})();
 </script>
 </body>
 </html>

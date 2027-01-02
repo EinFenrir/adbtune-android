@@ -9,6 +9,7 @@ import java.security.MessageDigest;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 /** The small web server behind the page. Every request needs the secret cookie. */
@@ -17,7 +18,8 @@ public class Web {
     private final Core core;
     private final String page, token, password;
     private final ServerSocket server;
-    private final ExecutorService pool = Executors.newFixedThreadPool(8);
+    private final ExecutorService pool = Executors.newFixedThreadPool(16);
+    private volatile Consumer<String> logger = s -> {};
 
     /** password == null means this phone only. */
     public Web(Core core, String page, String token, String password, int port) throws IOException {
@@ -34,10 +36,15 @@ public class Web {
                 try {
                     Socket s = server.accept();
                     pool.execute(() -> handle(s));
-                } catch (IOException ignored) {
+                } catch (IOException e) {
+                    if (!server.isClosed()) logger.accept("Web accept error: " + e.getMessage());
                 }
             }
         }, "web").start();
+    }
+
+    public void setLogger(Consumer<String> logger) {
+        this.logger = logger == null ? s -> {} : logger;
     }
 
     public void stop() {
@@ -62,9 +69,19 @@ public class Web {
         return MessageDigest.isEqual(a.getBytes(StandardCharsets.UTF_8), b.getBytes(StandardCharsets.UTF_8));
     }
 
+    private static String reason(int code) {
+        switch (code) {
+            case 200: return "OK";
+            case 303: return "See Other";
+            case 403: return "Forbidden";
+            case 404: return "Not Found";
+            default: return "Status";
+        }
+    }
+
     private static void send(OutputStream out, int code, String type, String body, String extra) throws IOException {
         byte[] data = body.getBytes(StandardCharsets.UTF_8);
-        String head = "HTTP/1.1 " + code + " OK\r\nContent-Type: " + type + "; charset=utf-8\r\nContent-Length: "
+        String head = "HTTP/1.1 " + code + " " + reason(code) + "\r\nContent-Type: " + type + "; charset=utf-8\r\nContent-Length: "
                 + data.length + "\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\nReferrer-Policy: no-referrer\r\n"
                 + "X-Content-Type-Options: nosniff\r\nConnection: close\r\n" + extra + "\r\n";
         out.write(head.getBytes(StandardCharsets.UTF_8));
@@ -73,13 +90,16 @@ public class Web {
     }
 
     private void handle(Socket socket) {
+        long t0 = System.nanoTime();
+        String method = "", target = "";
         try (Socket s = socket) {
             s.setSoTimeout(15000);
             InputStream in = new BufferedInputStream(s.getInputStream());
             OutputStream out = s.getOutputStream();
             String[] first = line(in).split(" ");
             if (first.length < 2) return;
-            String method = first[0], target = first[1];
+            method = first[0];
+            target = first[1];
             Map<String, String> headers = new HashMap<>();
             String h;
             while (!(h = line(in)).isEmpty() && headers.size() < 100) {
@@ -99,14 +119,12 @@ public class Web {
             for (String c : headers.getOrDefault("cookie", "").split(";"))
                 if (same(c.trim(), "k=" + token)) allowed = true;
             if (!allowed) {
-                // No password: a browser on the Wi-Fi gets the cookie. IP addresses only, to block DNS rebinding.
                 if (password != null && target.equals("/") && headers.getOrDefault("host", "").matches("[0-9.]+(:\\d+)?"))
                     send(out, 303, "text/html", "", "Location: /\r\nSet-Cookie: k=" + token
                             + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=31536000\r\n");
                 else send(out, 403, "text/plain", "Not allowed", "");
                 return;
             }
-            // Opening the page or running an action counts as using the app; background polling does not.
             if (target.equals("/") || method.equals("POST")) core.touch();
             if (method.equals("GET") && target.equals("/")) {
                 send(out, 200, "text/html", page, "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
@@ -140,10 +158,17 @@ public class Web {
                     return;
                 }
             } catch (Exception e) {
+                logger.accept("Web " + method + " " + target + " error: " + e.getMessage());
                 reply = new JSONObject().put("error", String.valueOf(e.getMessage()));
             }
             send(out, 200, "application/json", reply.toString(), "");
-        } catch (Exception ignored) {
+            long ms = (System.nanoTime() - t0) / 1_000_000L;
+            if (!target.equals("/api/status") && (ms >= 500 || method.equals("POST"))) {
+                logger.accept("Web " + method + " " + target + " (" + ms + "ms)");
+            }
+        } catch (IOException ignored) {
+        } catch (Exception e) {
+            logger.accept("Web handle error (" + method + " " + target + "): " + e.getMessage());
         }
     }
 }
