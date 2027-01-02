@@ -131,29 +131,97 @@ public class Core {
         return out;
     }
 
-    // ---- protected and running apps
+    // ---- protected, foreground and running apps
 
-    private Set<String> protectedApps() {
-        Set<String> keep = new HashSet<>(CORE);
-        Result r = sh("settings get secure default_input_method; echo;"
-                + "settings get secure dialer_default_application; echo;"
-                + "settings get secure sms_default_application; echo;"
-                + "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME;"
-                + "settings get secure enabled_accessibility_services | tr ':' '\\n';"
-                + "dumpsys activity activities | grep ResumedActivity | sed -nE 's/.* u[0-9]+ ([^\\/ ]+)\\/.*/\\1/p'");
-        // Without this list we could close the keyboard or launcher, so refuse.
-        if (r.code != 0) throw new IllegalStateException(r.out);
-        for (String line : r.out.split("\n")) {
-            String pkg = line.trim().split("/")[0];
-            if (isPkg(pkg)) keep.add(pkg);
-        }
-        return keep;
+    private static final class Snap {
+        final Set<String> keep = new HashSet<>();
+        final Set<String> foreground = new HashSet<>();
+        final Set<String> active = new HashSet<>();
     }
 
-    private List<App> running(List<App> apps, Set<String> keep) {
+    private static void addComponent(Set<String> out, String value) {
+        value = value.trim();
+        if (value.isEmpty() || value.equals("null")) return;
+        int slash = value.indexOf('/');
+        String pkg = slash >= 0 ? value.substring(0, slash) : value;
+        if (isPkg(pkg)) out.add(pkg);
+    }
+
+    private static final Pattern COMPONENT = Pattern.compile("([A-Za-z][\\w.]*)/");
+
+    private static void addMatches(Set<String> out, String text) {
+        Matcher m = COMPONENT.matcher(text);
+        while (m.find()) out.add(m.group(1));
+    }
+
+    private static String[] splitSections(String out, int n) {
+        String[] res = new String[n];
+        int start = 0;
+        for (int i = 0; i < n; i++) {
+            if (i == n - 1) {
+                res[i] = out.substring(start);
+                break;
+            }
+            String marker = "\n@" + (i + 1) + "@\n";
+            int idx = out.indexOf(marker, start);
+            if (idx < 0) return null;
+            res[i] = out.substring(start, idx);
+            start = idx + marker.length();
+        }
+        return res;
+    }
+
+    /**
+     * One shell call for protected apps, the app on screen and (optionally) active processes.
+     * Every ADB round trip is slow on low-end phones, so this stays one command.
+     */
+    private Snap snap(boolean active) {
+        String cmd = "settings list secure; echo; echo '@1@'; "
+                + "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME; echo; echo '@2@'; "
+                + "dumpsys activity activities | grep ResumedActivity | head -n 1; echo; echo '@3@'"
+                + (active ? "; ps -A -o NAME" : "");
+        Result r = host.sh(cmd, 15);
+        // Without this list we could close the keyboard or launcher, so refuse.
+        if (r.code != 0) throw new IllegalStateException(r.out);
+        String[] sec = splitSections(r.out, active ? 4 : 3);
+        if (sec == null) throw new IllegalStateException("Could not read running apps.");
+        Snap s = new Snap();
+        s.keep.addAll(CORE);
+        for (String line : sec[0].split("\n")) {
+            int eq = line.indexOf('=');
+            if (eq < 0) continue;
+            String key = line.substring(0, eq).trim(), value = line.substring(eq + 1).trim();
+            if (key.equals("default_input_method") || key.equals("dialer_default_application")
+                    || key.equals("sms_default_application")) {
+                addComponent(s.keep, value);
+            } else if (key.equals("enabled_accessibility_services")) {
+                for (String part : value.split(":")) addComponent(s.keep, part);
+            }
+        }
+        // launcher: "priority=0 package/.Activity" or a bare package name
+        for (String line : sec[1].split("\n")) addComponent(s.keep, line);
+        addMatches(s.keep, sec[1]);
+        // app on screen: "topResumedActivity=ActivityRecord{... u0 package/.Activity}"
+        for (String line : sec[2].split("\n")) addComponent(s.foreground, line);
+        addMatches(s.foreground, sec[2]);
+        s.keep.addAll(s.foreground);
+        if (active) for (String line : sec[3].split("\n")) {
+            String name = line.trim();
+            int colon = name.indexOf(':');
+            if (colon >= 0) name = name.substring(0, colon);
+            if (name.indexOf('.') > 0 && isPkg(name)) s.active.add(name);
+        }
+        return s;
+    }
+
+    private Set<String> protectedApps() {
+        return snap(false).keep;
+    }
+
+    private List<App> running(Set<String> active, Set<String> keep, List<App> apps) {
         List<App> out = new ArrayList<>();
         for (App a : apps)
-            if (!a.stopped && !a.disabled && (a.user || a.launchable) && !keep.contains(a.pkg)) out.add(a);
+            if (active.contains(a.pkg) && !a.disabled && (a.user || a.launchable) && !keep.contains(a.pkg)) out.add(a);
         out.sort(Comparator.comparing((App a) -> a.name.toLowerCase(Locale.ROOT)));
         return out;
     }
@@ -166,7 +234,7 @@ public class Core {
     }
 
     private Screen readScreen() {
-        Result r = sh("wm size; wm density");
+        Result r = host.sh("wm size; wm density", 15);
         String w = find("Physical size: (\\d+)x\\d+", r.out), h = find("Physical size: \\d+x(\\d+)", r.out);
         String d = find("Physical density: (\\d+)", r.out);
         if (r.code != 0 || w == null || d == null)
@@ -419,13 +487,16 @@ public class Core {
     }
 
     public JSONObject ramState() throws JSONException {
-        Set<String> keep = protectedApps();
+        Snap s = snap(true);
         Set<String> kept = kept();
+        Set<String> keep = new HashSet<>(s.keep);
         keep.addAll(kept);
+        keep.addAll(host.onScreen());
+        List<App> apps = host.apps();
         Map<String, String> names = new HashMap<>();
-        for (App a : host.apps()) names.put(a.pkg, a.name);
+        for (App a : apps) names.put(a.pkg, a.name);
         JSONArray running = new JSONArray(), keptOut = new JSONArray();
-        for (App a : running(host.apps(), keep)) running.put(new JSONObject().put("pkg", a.pkg).put("name", a.name));
+        for (App a : running(s.active, keep, apps)) running.put(new JSONObject().put("pkg", a.pkg).put("name", a.name));
         for (String p : kept) keptOut.put(new JSONObject().put("pkg", p).put("name", names.getOrDefault(p, p)));
         int[] mem = host.memory();
         return new JSONObject().put("available", mem[0]).put("total", mem[1]).put("battery", host.battery())
@@ -444,53 +515,14 @@ public class Core {
     }
 
     /**
-     * Apps that "Close all" leaves alone: whatever is on screen, plus the one used most recently.
-     * Several checks, because phone makers word dumpsys differently and any one can come up empty.
+     * One shell command that force stops a whole batch. Each app is checked first: a process Android
+     * ranks as foreground or visible (oom_score_adj below 200) is spared, so the app on screen is safe
+     * even if the foreground check above missed it.
      */
-    private Set<String> inUse() {
-        Set<String> out = new HashSet<>(host.onScreen());
-        String[] parts = sh("am stack list | grep visible=true; dumpsys window | grep -E 'mCurrentFocus|mFocusedApp';"
-                // processes Android itself ranks as foreground or visible
-                + "for f in $(grep -lE '^(0|50|1[0-9][0-9])$' /proc/[0-9]*/oom_score_adj 2>/dev/null); do "
-                + "tr '\\0' '\\n' 2>/dev/null <${f%/*}/cmdline | head -n 1 | sed 's/:.*//;s/$/\\//'; done;"
-                + "echo ---; dumpsys activity recents | grep 'Recent #'").out.split("---", 2);
-        Matcher m = Pattern.compile("([A-Za-z]\\w*(?:\\.\\w+)+)/").matcher(parts[0]);
-        while (m.find()) out.add(m.group(1));
-        if (parts.length > 1) for (String line : parts[1].split("\n")) {
-            String p = find("(?:A=\\d+:|I=)([\\w.]+)", line);
-            if (p != null && !line.contains("type=home") && !p.equals("com.henry.adbtune")) {
-                out.add(p);
-                break;
-            }
-        }
-        out.addAll(loadedBy(out));
-        return out;
-    }
-
-    /** Plugins and add-ons those apps have loaded. Force stopping one of these kills the app using it. */
-    private Set<String> loadedBy(Set<String> apps) {
-        Set<String> out = new HashSet<>();
-        String owner = null;
-        for (String line : sh("dumpsys activity processes | grep -E '\\*APP\\*|\\*PERS\\*|packageDependencies='")
-                .out.split("\n")) {
-            if (line.contains("*APP*") || line.contains("*PERS*")) {
-                owner = find("ProcessRecord\\{\\S+ \\d+:([\\w.]+)", line);
-            } else if (owner != null && apps.contains(owner)) {
-                String deps = find("packageDependencies=\\{([^}]*)", line);
-                if (deps != null) for (String d : deps.split("[, ]+")) if (isPkg(d)) out.add(d);
-            }
-        }
-        return out;
-    }
-
-    /**
-     * One shell command that force stops a whole batch, printing what happened to each app.
-     * With recheck, an app that has come to the screen since the list was made is left alone.
-     */
-    static String closeScript(List<String> pkgs, boolean recheck) {
+    static String closeScript(List<String> pkgs) {
         return "for p in " + String.join(" ", pkgs) + "; do s=; "
-                + (recheck ? "for i in $(pidof $p); do read -r a 2>/dev/null </proc/$i/oom_score_adj"
-                        + " && [ \"$a\" -lt 200 ] && s=1; done; " : "")
+                + "for i in $(pidof $p 2>/dev/null); do read -r a 2>/dev/null </proc/$i/oom_score_adj"
+                + " && [ \"$a\" -lt 200 ] && s=1; done; "
                 + "if [ \"$s\" ]; then echo spared $p; "
                 + "elif cmd activity force-stop $p >/dev/null 2>&1; then echo closed $p; "
                 + "else echo failed $p; fi; done";
@@ -499,30 +531,31 @@ public class Core {
     /** items == null closes everything that is running. */
     public Result close(List<String> items) {
         long start = host.clock();
-        Set<String> keep;
+        Snap s;
         try {
-            keep = protectedApps();
+            s = snap(true);
         } catch (IllegalStateException e) {
             return fail(e.getMessage());
         }
+        Set<String> keep = new HashSet<>(s.keep);
         keep.addAll(kept());
+        keep.addAll(host.onScreen());
         boolean all = items == null;
         if (all) {
-            keep.addAll(inUse());
             items = new ArrayList<>();
-            for (App a : running(host.packages(), keep)) items.add(a.pkg);
+            for (App a : running(s.active, keep, host.packages())) items.add(a.pkg);
         }
         List<String> closable = new ArrayList<>();
-        for (String p : items) if (!keep.contains(p)) closable.add(p);
+        for (String p : items) if (isPkg(p) && !keep.contains(p)) closable.add(p);
         int left = items.size() - closable.size();
-        if (closable.isEmpty()) return ok("Nothing to close." + leftNote(left));
+        if (closable.isEmpty()) return ok("Nothing to close." + (left > 0 ? "\nLeft open: " + left : ""));
 
         int before = host.memory()[0], closed = 0;
         List<String> failed = new ArrayList<>();
         for (int i = 0; i < closable.size(); i += BATCH) {
             List<String> batch = closable.subList(i, Math.min(i + BATCH, closable.size()));
             Set<String> unanswered = new LinkedHashSet<>(batch);
-            for (String line : host.sh(closeScript(batch, all), 30).out.split("\n")) {
+            for (String line : host.sh(closeScript(batch), 20).out.split("\n")) {
                 String[] w = line.trim().split(" ");
                 if (w.length != 2 || !unanswered.remove(w[1])) continue;
                 if (w[0].equals("closed")) closed++;
@@ -535,24 +568,23 @@ public class Core {
                 break;
             }
         }
+        if (closed == 0 && failed.isEmpty())
+            return ok("Nothing to close." + (left > 0 ? "\nLeft open: " + left : ""));
         try {
-            Thread.sleep(1000);   // give Android a moment to take the memory back
+            Thread.sleep(600);   // give Android a moment to take the memory back
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
         int after = host.memory()[0];
         long seconds = Math.max(1, Math.round((host.clock() - start) / 1000.0));
-        // The first two lines are all a toast can show, so keep them short.
+        // The first line goes in a toast, so keep it short.
         String msg = "Freed " + Math.max(0, after - before) + " MB · closed " + closed + (closed == 1 ? " app" : " apps")
-                + "\nFree RAM " + before + " → " + after + " MB · took " + seconds + " s" + leftNote(left);
+                + "\nFree RAM " + before + " → " + after + " MB · " + seconds + " s"
+                + (left > 0 ? " · left open " + left : "");
         if (!failed.isEmpty())
             msg += "\nFailed: " + String.join(", ", failed.subList(0, Math.min(5, failed.size())))
                     + (failed.size() > 5 ? " and " + (failed.size() - 5) + " more" : "");
         return new Result(closed > 0 || failed.isEmpty() ? 0 : 1, msg);
-    }
-
-    private static String leftNote(int n) {
-        return n > 0 ? "\nLeft open: " + n + " (in use, protected or kept)" : "";
     }
 
     private Result ramAction(String action, JSONObject data) {
@@ -567,7 +599,7 @@ public class Core {
                     all.addAll(pkgList(data.optJSONArray("pkgs")));
                     writeLines(keptFile(), all);
                     int added = all.size() - before;
-                    return ok(added > 0 ? "Kept " + added + " app(s). They won't be closed." : "Already kept.");
+                    return ok(added > 0 ? "Kept " + added + " app(s)." : "Already kept.");
                 }
                 case "ram_unkeep": {
                     Set<String> all = kept();

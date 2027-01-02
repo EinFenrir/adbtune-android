@@ -27,28 +27,32 @@ final class Notif {
 
     private static String last;
 
-    /** The permanent notification with the button. */
+    /** The permanent notification with the button. The last result survives a restart. */
     static void show(Context c, String text) {
-        if (text != null) last = text;   // the last result stays as the title
+        if (text != null) {
+            last = text;
+            if (App.it != null && !text.startsWith("Closing"))
+                App.it.prefs().edit().putString("last", text).apply();
+        } else if (last == null && App.it != null) {
+            last = App.it.prefs().getString("last", null);
+        }
         int[] m = App.it.memory();
         post(c, "Free RAM: " + m[0] + " of " + m[1] + " MB");
     }
 
-    /** Left behind when the app closes itself. No RAM figure, because nothing would update it. */
-    static void asleep(Context c) {
-        post(c, "Closed to save RAM. Close all still works.");
-    }
-
     private static void post(Context c, String ram) {
-        String[] p = last == null ? new String[]{"adbtune"} : last.split("\\. |\n", 2);
+        String raw = last == null ? "adbtune" : last;
+        int nl = raw.indexOf('\n');
+        String title = nl < 0 ? raw : raw.substring(0, nl);
+        String detail = nl < 0 ? null : raw.substring(nl + 1);
         Notification.Action close = new Notification.Action.Builder(
                 Icon.createWithResource(c, R.drawable.ic_stat), "Close all apps",
                 action(c, Receiver.CLOSE_ALL, PendingIntent.FLAG_IMMUTABLE)).build();
         manager(c).notify(MAIN, new Notification.Builder(c, "main")
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle(p[0])
+                .setContentTitle(title)
                 .setContentText(ram)
-                .setStyle(new Notification.BigTextStyle().bigText(p.length > 1 ? ram + "\n" + p[1] : ram))
+                .setStyle(new Notification.BigTextStyle().bigText(detail == null ? ram : ram + "\n" + detail))
                 .setContentIntent(open(c))
                 .setDeleteIntent(action(c, Receiver.REPOST, PendingIntent.FLAG_IMMUTABLE))
                 .setOngoing(true)

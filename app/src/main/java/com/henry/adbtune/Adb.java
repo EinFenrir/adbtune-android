@@ -1,11 +1,16 @@
 package com.henry.adbtune;
 
 import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Build;
 import android.provider.Settings;
 import android.sun.security.x509.*;
 
 import java.io.*;
+import java.net.InetSocketAddress;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.security.*;
@@ -17,6 +22,7 @@ import java.util.Random;
 import java.util.concurrent.*;
 
 import io.github.muntashirakon.adb.AbsAdbConnectionManager;
+import io.github.muntashirakon.adb.AdbAuthenticationFailedException;
 import io.github.muntashirakon.adb.AdbStream;
 
 /** The app's own ADB connection to this phone's Wireless debugging. */
@@ -25,8 +31,8 @@ public class Adb extends AbsAdbConnectionManager {
     private final PrivateKey key;
     private final Certificate cert;
     private final ExecutorService pool = Executors.newCachedThreadPool();
-    private long failedAt;
-    private String lastError = "";
+    private volatile long failedAt;
+    private volatile String lastError = "";
     /** Runs once after each new connection. */
     Runnable onConnected;
 
@@ -94,23 +100,85 @@ public class Adb extends AbsAdbConnectionManager {
         }
     }
 
-    /** Returns null when connected, otherwise what is wrong. */
+    private static boolean portOpen(int port) {
+        try (Socket s = new Socket()) {
+            s.connect(new InetSocketAddress("127.0.0.1", port), 300);
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private boolean onWifi() {
+        ConnectivityManager cm = context.getSystemService(ConnectivityManager.class);
+        if (cm == null) return false;
+        Network n = cm.getActiveNetwork();
+        NetworkCapabilities caps = n == null ? null : cm.getNetworkCapabilities(n);
+        return caps != null && (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET));
+    }
+
+    private void connected() {
+        if (onConnected != null) pool.execute(onConnected);
+    }
+
+    /**
+     * Returns null when connected, otherwise what is wrong.
+     * Tries the phone's own adb port first (127.0.0.1:5555, works on mobile data after
+     * "adb tcpip 5555"), then Wireless debugging over Wi-Fi.
+     */
     synchronized String ensure() {
         if (isConnected()) return null;
         // The page asks every second; don't retry that often.
-        if (System.currentTimeMillis() - failedAt < 5000) return lastError;
-        try {
-            enableWirelessDebugging();
-            disconnect();
-            if (!connectTls(context, 8000) && !isConnected()) throw new IOException("connection refused");
-        } catch (Exception e) {
-            failedAt = System.currentTimeMillis();
-            lastError = "Not connected. Check Wi-Fi and Wireless debugging, or pair again under Setup. ("
-                    + e.getClass().getSimpleName() + ")";
-            return lastError;
+        if (System.currentTimeMillis() - failedAt < 10000) return lastError;
+        boolean allowHint = false;
+
+        // 1. adb tcpip 5555, reachable inside the phone without any network.
+        if (portOpen(5555)) {
+            try {
+                disconnect();
+                // Unauthorised is normal the first time: the phone shows "Allow USB debugging?".
+                setThrowOnUnauthorised(false);
+                setTimeout(20, TimeUnit.SECONDS);
+                if (connect("127.0.0.1", 5555) || isConnected()) {
+                    connected();
+                    return null;
+                }
+                allowHint = true;   // the prompt was shown but not answered in time
+            } catch (AdbAuthenticationFailedException e) {
+                allowHint = true;
+            } catch (Exception ignored) {
+            }
+            try {
+                disconnect();
+            } catch (IOException ignored) {
+            }
         }
-        if (onConnected != null) pool.execute(onConnected);
-        return null;
+
+        // 2. Wireless debugging over Wi-Fi (mDNS).
+        if (onWifi()) {
+            try {
+                disconnect();
+                setThrowOnUnauthorised(true);
+                setTimeout(10, TimeUnit.SECONDS);
+                enableWirelessDebugging();
+                if (connectTls(context, 8000) || isConnected()) {
+                    connected();
+                    return null;
+                }
+            } catch (Exception ignored) {
+            }
+            try {
+                disconnect();
+            } catch (IOException ignored) {
+            }
+        }
+
+        failedAt = System.currentTimeMillis();
+        if (allowHint) lastError = "Tap Allow on the phone, then try again.";
+        else if (!onWifi()) lastError = "Not connected. On mobile data, turn on port 5555 (adb tcpip 5555) first.";
+        else lastError = "Not connected. Check Wireless debugging or pair again.";
+        return lastError;
     }
 
     void retryNow() { failedAt = 0; }

@@ -1,9 +1,9 @@
 package com.henry.adbtune;
 
+import android.app.AppOpsManager;
 import android.app.Application;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
-import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -17,8 +17,6 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
-import android.service.notification.NotificationListenerService;
-import android.provider.Settings;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -34,11 +32,15 @@ public class App extends Application implements Core.Host {
     static App it;
 
     final ExecutorService background = Executors.newSingleThreadExecutor();
+    /** Actions (Close all, pairing) never wait behind a slow connection attempt. */
+    final ExecutorService actions = Executors.newCachedThreadPool();
+    private final java.util.concurrent.atomic.AtomicBoolean connecting = new java.util.concurrent.atomic.AtomicBoolean();
     Adb adb;
     Core core;
     Web web;
     String webError;
     private final Map<String, String> labels = new HashMap<>();
+    private final Set<String> launchable = new HashSet<>();
 
     @Override
     public void onCreate() {
@@ -53,9 +55,8 @@ public class App extends Application implements Core.Host {
         }
         core.touch();
         startWeb();
-        keepListener();
         Notif.show(this, null);
-        // Every 10 s: close the app if it has been idle, otherwise refresh the free RAM while the screen is on.
+        // Every 10 s: reset the process if it has been idle, otherwise refresh free RAM while the screen is on.
         Handler h = new Handler(Looper.getMainLooper());
         h.postDelayed(new Runnable() {
             @Override public void run() {
@@ -66,9 +67,9 @@ public class App extends Application implements Core.Host {
         }, 10000);
     }
 
-    // ---- closing ourselves when idle
+    // ---- resetting ourselves when idle
 
-    /** Minutes without use before the app closes itself. 0 means never. */
+    /** Minutes without use before the app restarts itself fresh. 0 means never. */
     int idleMinutes() { return prefs().getInt("idle", 5); }
 
     private boolean idle() {
@@ -76,23 +77,18 @@ public class App extends Application implements Core.Host {
         return minutes > 0 && !MainActivity.visible && core.idle(minutes * 60000L);
     }
 
-    /** A bound listener is what makes Android keep this app running, and restart it if it dies. */
-    private void keepListener() {
-        try {
-            NotificationListenerService.requestRebind(new ComponentName(this, Listener.class));
-        } catch (RuntimeException ignored) {
-        }
-    }
-
-    /** Frees the app's memory. The notification stays, and its button starts the app again. */
+    /**
+     * Frees the app's memory. The bound notification listener makes Android start the app again;
+     * an alarm 2 s later makes sure of it, so the notification (with RAM) and the PC page keep working.
+     */
     private void closeSelf() {
-        if (Listener.bound != null) Listener.bound.requestUnbind();   // or Android restarts us at once
         if (MainActivity.current != null) MainActivity.current.finishAndRemoveTask();
-        Notif.asleep(this);
-        new Handler(Looper.getMainLooper()).postDelayed(() -> {
-            if (idle()) android.os.Process.killProcess(android.os.Process.myPid());
-            else keepListener();   // something came in at the last moment
-        }, 1500);
+        android.app.PendingIntent again = android.app.PendingIntent.getBroadcast(this, 99,
+                new Intent(this, Receiver.class).setAction(Receiver.REPOST),
+                android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
+        getSystemService(android.app.AlarmManager.class).setAndAllowWhileIdle(
+                android.app.AlarmManager.RTC, System.currentTimeMillis() + 2000, again);
+        android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     SharedPreferences prefs() { return getSharedPreferences("app", MODE_PRIVATE); }
@@ -125,12 +121,24 @@ public class App extends Application implements Core.Host {
         }
     }
 
-    /** Turns Wireless debugging on and connects. Used after pairing, boot and restarts. */
+    /** Connects (or reconnects) ADB. Used after pairing, boot and restarts. */
     void connect() {
+        if (!connecting.compareAndSet(false, true)) return;
         background.execute(() -> {
-            adb.retryNow();
-            if (adb.ensure() == null) adb.sh("appops set " + getPackageName() + " GET_USAGE_STATS allow", 30);
+            try {
+                adb.retryNow();
+                if (adb.ensure() == null && !usageGranted())
+                    adb.sh("appops set " + getPackageName() + " GET_USAGE_STATS allow", 30);
+            } finally {
+                connecting.set(false);
+            }
         });
+    }
+
+    private boolean usageGranted() {
+        AppOpsManager ops = getSystemService(AppOpsManager.class);
+        return ops.unsafeCheckOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS,
+                android.os.Process.myUid(), getPackageName()) == AppOpsManager.MODE_ALLOWED;
     }
 
     /** Right after pairing: let the app give itself what it needs. */
@@ -140,6 +148,7 @@ public class App extends Application implements Core.Host {
         if (error != null) return error;
         String me = getPackageName();
         String cmd = "pm grant " + me + " android.permission.WRITE_SECURE_SETTINGS; "
+                + "appops set " + me + " GET_USAGE_STATS allow; "
                 + "cmd notification allow_listener " + me + "/" + me + ".Listener; "
                 + "cmd deviceidle whitelist +" + me;
         if (Build.VERSION.SDK_INT >= 33) cmd += "; pm grant " + me + " android.permission.POST_NOTIFICATIONS";
@@ -164,14 +173,18 @@ public class App extends Application implements Core.Host {
 
     @Override
     public Set<String> onScreen() {
-        long now = System.currentTimeMillis();
-        UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 6 * 3600000L, now);
-        UsageEvents.Event event = new UsageEvents.Event();
-        String last = null;
-        while (events != null && events.getNextEvent(event))
-            if (event.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) last = event.getPackageName();
         Set<String> out = new HashSet<>();
-        if (last != null) out.add(last);
+        long now = System.currentTimeMillis();
+        try {
+            // The app in front was resumed recently; a short window keeps this query cheap.
+            UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 30L * 60000, now);
+            UsageEvents.Event event = new UsageEvents.Event();
+            String last = null;
+            while (events != null && events.getNextEvent(event))
+                if (event.getEventType() == UsageEvents.Event.ACTIVITY_RESUMED) last = event.getPackageName();
+            if (last != null) out.add(last);
+        } catch (RuntimeException ignored) {
+        }
         return out;
     }
 
@@ -187,10 +200,11 @@ public class App extends Application implements Core.Host {
 
     private synchronized List<Core.App> installed(boolean names) {
         PackageManager pm = getPackageManager();
-        Set<String> launchable = new HashSet<>();
-        Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-        for (ResolveInfo r : pm.queryIntentActivities(launcher, PackageManager.MATCH_DISABLED_COMPONENTS))
-            launchable.add(r.activityInfo.packageName);
+        if (launchable.isEmpty()) {
+            Intent launcher = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+            for (ResolveInfo r : pm.queryIntentActivities(launcher, PackageManager.MATCH_DISABLED_COMPONENTS))
+                launchable.add(r.activityInfo.packageName);
+        }
         List<Core.App> out = new ArrayList<>();
         for (ApplicationInfo a : pm.getInstalledApplications(0)) {
             String name = labels.get(a.packageName);

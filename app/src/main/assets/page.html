@@ -179,7 +179,6 @@ details.adv>summary::before{content:"▸\FE0E";border:0;background:none}details.
       </div>
       <div class="confirm" id="confirm" hidden>
         <div class="row between"><strong>Keep this resolution?</strong><span class="pill" id="countNum"></span></div>
-        <div class="muted small" style="margin-top:3px">Changed back automatically if you don't keep it.</div>
         <div class="bar"><div id="barFill"></div></div>
         <div class="actions">
           <button class="primary" id="keepBtn">Keep</button>
@@ -189,11 +188,11 @@ details.adv>summary::before{content:"▸\FE0E";border:0;background:none}details.
       <details class="adv">
       <summary>Advanced settings</summary>
       <div class="setting">
-        <div><div>Density override</div><div class="muted small">120–640 DPI. Changes the UI scale.</div></div>
+        <div>Density</div>
         <div class="inline"><input id="dpi" type="number" min="120" max="640" inputmode="numeric" placeholder="e.g. 240" aria-label="Density"><button id="dpiBtn">Set</button></div>
       </div>
       <div class="setting">
-        <div><div>Animation speed</div><div class="muted small">0 turns animations off; 1 is normal.</div></div>
+        <div>Animation speed</div>
         <div class="inline"><select id="anim" aria-label="Animation speed"><option value="0">Off (0)</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option></select><button id="animBtn">Set</button></div>
       </div>
     </details>
@@ -225,7 +224,6 @@ details.adv>summary::before{content:"▸\FE0E";border:0;background:none}details.
 
       <div class="msg" id="ramResult" hidden></div>
       <div class="label">Running apps <span id="ramCount" class="muted" style="text-transform:none;letter-spacing:0"></span></div>
-      <div class="muted small" style="margin:-4px 0 8px">Open in the background. Keyboard, launcher, the app on screen and kept apps are left alone.</div>
       <div id="ramList" class="appList ramList"><div class="muted empty">Reading running apps…</div></div>
       <div class="actions">
         <button class="warn" id="ramCloseSel" disabled>Close selected</button>
@@ -235,7 +233,7 @@ details.adv>summary::before{content:"▸\FE0E";border:0;background:none}details.
         <button id="ramRefresh">Refresh</button>
       </div>
 
-      <div class="label">Kept apps <span class="muted" style="text-transform:none;letter-spacing:0;font-weight:400">never closed</span></div>
+      <div class="label">Kept apps</div>
       <div class="chips" id="keptList"><span class="muted small">None.</span></div>
 
       <div class="label">Saved lists</div>
@@ -429,7 +427,7 @@ async function refresh() {
     $('dot').className = 'dot ok';
     $('status').textContent = 'Connected';
     $('currentPill').textContent = state.now.replace('x', ' × ') + ' · ' + state.nowDpi + ' DPI';
-    $('physical').textContent = 'Phone screen: ' + state.w + ' × ' + state.h + ' at ' + state.dpi + ' DPI';
+    $('physical').textContent = 'Phone: ' + state.w + ' × ' + state.h + ' · ' + state.dpi + ' DPI';
     $('confirm').hidden = !waiting;
     $('idle').hidden = waiting;
     if (waiting) {
@@ -456,6 +454,7 @@ async function screenAction(action, value) {
   } finally {
     busy = false;
     await refresh();
+    scheduleScreen();
   }
 }
 $('slider').addEventListener('input', preview);
@@ -543,7 +542,7 @@ function perfText(scale, fps) {
   const bits = [];
   if (scale) bits.push(Math.round(parseFloat(scale) * 100) + '%');
   if (fps) bits.push(fps + ' FPS');
-  return bits.length ? bits.join(' · ') : 'Default (no override)';
+  return bits.length ? bits.join(' · ') : 'Default';
 }
 function setPerf(scale, fps) {
   scale = scale || '';
@@ -706,7 +705,7 @@ function renderRam() {
   if (!running.length) {
     const div = document.createElement('div');
     div.className = 'muted empty';
-    div.textContent = 'No running apps to close.';
+    div.textContent = 'No running apps.';
     list.append(div);
   }
 
@@ -731,7 +730,7 @@ function renderRam() {
     x.textContent = '×';
     b.append(label, x);
     b.onclick = () => {
-      if (confirm('Stop keeping ' + shown + '? It can be closed again.')) {
+      if (confirm('Stop keeping ' + shown + '?')) {
         ramAction('ram_unkeep', { pkg: a.pkg });
       }
     };
@@ -744,7 +743,7 @@ function renderRam() {
   if (!lists.length) {
     const d = document.createElement('div');
     d.className = 'muted small';
-    d.textContent = 'None saved yet.';
+    d.textContent = 'None.';
     wrap.append(d);
   }
   for (const l of lists) {
@@ -863,7 +862,7 @@ $('ramKeepSel').onclick = () => {
 };
 $('ramSaveSel').onclick = () => {
   if (!ramSelected.size) return;
-  const name = (prompt('List name (letters, digits, - or _):') || '').trim();
+  const name = (prompt('List name:') || '').trim();
   if (!name) return;
   if (!/^[A-Za-z0-9_-]+$/.test(name)) {
     showToast('Use letters, digits, - or _ for the list name.', false);
@@ -930,6 +929,17 @@ $('editBtn').onclick = () => {
 };
 if (window.Native) { $('menuBtn').hidden = false; $('menuBtn').onclick = () => Native.menu(); }
 
+let screenTimer = 0;
+function scheduleScreen() {
+  clearTimeout(screenTimer);
+  screenTimer = setTimeout(async () => {
+    if (!document.hidden) await refresh();
+    scheduleScreen();
+  }, state && state.left > 0 ? 1000 : 10000);
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { refresh(); scheduleScreen(); }
+});
 setInterval(async () => {
   if (document.hidden || !ram || ramBusy) return;
   try {
@@ -941,10 +951,10 @@ setInterval(async () => {
     $('ramFill').style.width = (m.available / m.total * 100) + '%';
   } catch (e) {}
 }, 3000);
-setInterval(() => { if (!document.hidden) refresh(); }, 1000);
 refresh();
 loadApps();
 loadRam();
+scheduleScreen();
 </script>
 </body>
 </html>

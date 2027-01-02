@@ -5,6 +5,9 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.widget.Toast;
 
 public class Receiver extends BroadcastReceiver {
     static final String CLOSE_ALL = "com.henry.adbtune.CLOSE_ALL";
@@ -20,23 +23,24 @@ public class Receiver extends BroadcastReceiver {
                 app.core.begin();
                 Notif.show(app, "Closing apps…");
                 PendingResult pending = goAsync();
-                app.background.execute(() -> {
-                    String out;
+                app.actions.execute(() -> {
+                    String result;
                     try {
                         app.adb.retryNow();
-                        // After a self-close the connection has to be found again first, so say so.
-                        if (!app.adb.isConnected()) Notif.show(app, "Connecting…");
-                        // A toast is drawn underneath the notification panel, so close the panel first.
-                        app.adb.sh("cmd statusbar collapse", 10);
-                        Notif.show(app, "Closing apps…");
-                        out = app.core.close(null).out;
-                    } catch (Exception e) {
-                        out = "Failed: " + e.getMessage();
+                        Core.Result r = app.core.close(null);
+                        if (r.code != 0) {   // the old connection may have died (e.g. Wi-Fi went away)
+                            app.adb.retryNow();
+                            r = app.core.close(null);
+                        }
+                        result = r.out;
+                    } catch (Throwable e) {
+                        result = "Failed: " + e.getMessage();
                     }
-                    String result = out;
                     Notif.show(app, result);
-                    new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
-                        android.widget.Toast.makeText(app, result, android.widget.Toast.LENGTH_LONG).show();
+                    // A toast shows one or two lines, so use only the summary line.
+                    String summary = result.split("\n", 2)[0];
+                    new Handler(Looper.getMainLooper()).post(() -> {
+                        Toast.makeText(app, summary, Toast.LENGTH_LONG).show();
                         app.core.end();
                         pending.finish();
                     });
@@ -51,6 +55,7 @@ public class Receiver extends BroadcastReceiver {
             }
             case REPOST:
                 Notif.show(app, null);
+                app.connect();
                 break;
             default:   // boot finished, or the app was updated
                 Notif.show(app, null);

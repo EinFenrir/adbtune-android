@@ -91,18 +91,18 @@ public class MainActivity extends Activity {
         int checked = 1;
         for (int i = 0; i < minutes.length; i++) if (minutes[i] == App.it.idleMinutes()) checked = i;
         new AlertDialog.Builder(this)
-                .setTitle("Close adbtune when idle")
+                .setTitle("Auto-close when idle")
                 .setSingleChoiceItems(names, checked, (d, i) -> {
                     App.it.prefs().edit().putInt("idle", minutes[i]).apply();
                     d.dismiss();
                 })
-                .setNegativeButton("Close", null)
                 .show();
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        App.it.core.touch();
         Notif.show(this, null);
         App.it.connect();
         if (App.it.web == null) load();
@@ -125,12 +125,11 @@ public class MainActivity extends Activity {
         new AlertDialog.Builder(this)
                 .setTitle("Setup")
                 .setMessage((App.it.adb.isConnected() ? "Connected." : "Not connected.")
-                        + (granted ? "\nPaired before." : "")
-                        + "\n\nTo pair: tap Pair, then open Developer options > Wireless debugging > "
-                        + "Pair device with pairing code. Leave that box open, pull down the notifications "
-                        + "and type the code into \"Pair adbtune\".")
+                        + (granted ? " Paired." : "")
+                        + "\n\nPair: tap Pair, then type the code from Wireless debugging into the notification."
+                        + "\nMobile data: run adb tcpip 5555 (e.g. in LADB) first, then tap Allow once.")
                 .setPositiveButton("Pair", (d, w) -> {
-                    Notif.pairing(this, "Open \"Pair device with pairing code\", then enter the code here.");
+                    Notif.pairing(this, "Type the code from Wireless debugging.");
                     try {
                         startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
                     } catch (ActivityNotFoundException e) {
@@ -159,8 +158,7 @@ public class MainActivity extends Activity {
         boolean on = App.it.prefs().getBoolean("wifi", false);
         new AlertDialog.Builder(this)
                 .setTitle("Wi-Fi access: " + (on ? "on" : "off"))
-                .setMessage("PC address: http://" + address() + ":" + App.PORT + "/\n"
-                        + "No password: anyone on this Wi-Fi can control the phone while it's on.")
+                .setMessage("http://" + address() + ":" + App.PORT + "/\nNo password.")
                 .setPositiveButton(on ? "Turn off" : "Turn on", (d, w) -> {
                     App.it.prefs().edit().putBoolean("wifi", !on).apply();
                     App.it.startWeb();

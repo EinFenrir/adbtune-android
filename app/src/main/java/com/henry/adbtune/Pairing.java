@@ -9,10 +9,10 @@ import io.github.muntashirakon.adb.android.AdbMdns;
 
 final class Pairing {
     static void pair(App app, String code) {
-        Notif.pairing(app, "Pairing… keep the pairing box open.");
-        app.background.execute(() -> {
+        Notif.pairing(app, "Pairing… keep the box open.");
+        app.actions.execute(() -> {
             if (!code.matches("\\d{6}")) {
-                Notif.pairing(app, "The code must be 6 digits. Try again.");
+                Notif.pairing(app, "Code must be 6 digits. Try again.");
                 return;
             }
             String[] host = new String[1];
@@ -28,7 +28,7 @@ final class Pairing {
             try {
                 mdns.start();
                 if (!found.await(10, TimeUnit.SECONDS)) {
-                    Notif.pairing(app, "Pairing box not found. Keep \"Pair device with pairing code\" open and enter the code again.");
+                    Notif.pairing(app, "Pairing box not found. Try again.");
                     return;
                 }
                 app.adb.pair(host[0], port[0], code);
@@ -36,7 +36,7 @@ final class Pairing {
                 String error = app.grantAll();
                 Notif.pairing(app, error == null ? "Done. adbtune is ready." : "Paired, but: " + error);
             } catch (Throwable e) {
-                Notif.pairing(app, "Pairing failed (" + e.getClass().getSimpleName() + "). Check the code and try again.");
+                Notif.pairing(app, "Pairing failed (" + e.getClass().getSimpleName() + ").");
             } finally {
                 mdns.stop();
             }

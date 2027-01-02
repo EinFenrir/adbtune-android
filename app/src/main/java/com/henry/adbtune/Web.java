@@ -106,9 +106,8 @@ public class Web {
                 else send(out, 403, "text/plain", "Not allowed", "");
                 return;
             }
-            // Opening the page, or anything from another device, counts as using the app.
-            // The phone's own background polling does not.
-            if (target.equals("/") || !s.getInetAddress().isLoopbackAddress()) core.touch();
+            // Opening the page or running an action counts as using the app; background polling does not.
+            if (target.equals("/") || method.equals("POST")) core.touch();
             if (method.equals("GET") && target.equals("/")) {
                 send(out, 200, "text/html", page, "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; "
                         + "script-src 'unsafe-inline'; connect-src 'self'; img-src data:; base-uri 'none'\r\n");
