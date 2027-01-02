@@ -58,6 +58,7 @@ public class Test {
             }
             public int[] memory() { return new int[]{free, 3000}; }
             public Set<String> onScreen() { return new HashSet<>(List.of("com.used")); }
+            public Set<String> protectedApps() { return new HashSet<>(List.of("com.kb", "com.launcher", "com.front")); }
             public long clock() { return now; }
             public JSONObject battery() throws JSONException { return new JSONObject().put("level", 50); }
         };
@@ -72,21 +73,20 @@ public class Test {
         Core.Result closed = core.close(null);
         List<String> scripts = ran.stream().filter(c -> c.startsWith("for p in ")).toList();
         check(scripts.size() == 1, "one command for the whole batch");
-        check(ran.stream().filter(c -> c.startsWith("settings list secure")).count() == 1,
-                "one prep command for protected/foreground/active apps");
+        check(ran.stream().filter(c -> c.equals("ps -A -o NAME")).count() == 1,
+                "one shell prep for active apps; protected apps come from Android");
         String list = scripts.get(0).substring(9, scripts.get(0).indexOf(';')).trim();
         check(list.equals("com.a com.late com.plugin"),
                 "spares kept, on screen, foreground, keyboard, launcher and self: " + list);
         check(scripts.get(0).contains("oom_score_adj"), "re-checks oom_score_adj before each kill");
-        check(closed.out.startsWith("Freed 300 MB \u00b7 closed 2 apps\nFree RAM 900 \u2192 1200 MB"),
-                "result: " + closed.out);
-        check(closed.out.contains("left open 1"), "reports the app spared at the last moment");
+        check(closed.out.equals("Freed 300 MB \u00b7 closed 2 apps"), "result: " + closed.out);
+        check(!closed.out.contains("left open"), "no left-open count");
 
         ran.clear();
         free = 900;
         Core.Result picked = core.act(new JSONObject("{\"action\":\"ram_close\",\"pkgs\":[\"com.a\"]}"));
         check(ran.stream().anyMatch(c -> c.startsWith("for p in com.a;")), "picked app is closed");
-        check(picked.out.startsWith("Freed 300 MB \u00b7 closed 1 app"), "picked result: " + picked.out);
+        check(picked.out.equals("Freed 300 MB \u00b7 closed 1 app"), "picked result: " + picked.out);
 
         ran.clear();
         Core.Result keptPick = core.act(new JSONObject("{\"action\":\"ram_close\",\"pkgs\":[\"com.b\"]}"));
@@ -120,6 +120,8 @@ public class Test {
         check(c.send(HttpRequest.newBuilder(URI.create(base + "/api/ram")).build(), s).statusCode() == 403, "no cookie refused");
         var ram = c.send(HttpRequest.newBuilder(URI.create(base + "/api/ram")).header("Cookie", "k=tok").build(), s);
         check(ram.body().contains("\"available\":900"), "ram over http");
+        var st = c.send(HttpRequest.newBuilder(URI.create(base + "/api/status")).header("Cookie", "k=tok").build(), s);
+        check(st.body().contains("\"version\"") && st.body().contains("\"closing\":false"), "cheap ram status over http");
         now += 61000;
         c.send(HttpRequest.newBuilder(URI.create(base + "/api/mem")).header("Cookie", "k=tok").build(), s);
         c.send(HttpRequest.newBuilder(URI.create(base + "/api/screen")).header("Cookie", "k=tok").build(), s);

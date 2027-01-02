@@ -6,7 +6,8 @@ import android.content.Intent;
 import android.graphics.drawable.Icon;
 
 final class Notif {
-    private static final int MAIN = 1, PAIR = 2;
+    static final int MAIN = 1;
+    private static final int PAIR = 2;
     static final String KEY_CODE = "code";
 
     private static NotificationManager manager(Context c) {
@@ -27,20 +28,33 @@ final class Notif {
 
     private static String last;
 
-    /** The permanent notification with the button. The last result survives a restart. */
-    static void show(Context c, String text) {
-        if (text != null) {
-            last = text;
-            if (App.it != null && !text.startsWith("Closing"))
-                App.it.prefs().edit().putString("last", text).apply();
-        } else if (last == null && App.it != null) {
-            last = App.it.prefs().getString("last", null);
+    private static void saveText(Context c, String text) {
+        if (text == null) {
+            if (last == null && App.it != null) {
+                String saved = App.it.prefs().getString("last", null);
+                if (saved != null) {
+                    // Drop old extra lines (and the old Free RAM arrow line) from earlier versions.
+                    int nl = saved.indexOf('\n');
+                    if (nl >= 0) {
+                        int failed = saved.indexOf("\nFailed:");
+                        saved = saved.substring(0, nl) + (failed >= 0 ? saved.substring(failed) : "");
+                    }
+                }
+                last = saved;
+            }
+            return;
         }
-        int[] m = App.it.memory();
-        post(c, "Free RAM: " + m[0] + " of " + m[1] + " MB");
+        last = text;
+        if (App.it != null && !text.startsWith("Closing"))
+            App.it.prefs().edit().putString("last", text).apply();
     }
 
-    private static void post(Context c, String ram) {
+    /** The permanent notification with the button, reused by the foreground service. */
+    static Notification build(Context c, String text) {
+        manager(c);
+        saveText(c, text);
+        int[] m = App.it == null ? new int[]{0, 0} : App.it.memory();
+        String ram = "Free RAM: " + m[0] + " of " + m[1] + " MB";
         String raw = last == null ? "adbtune" : last;
         int nl = raw.indexOf('\n');
         String title = nl < 0 ? raw : raw.substring(0, nl);
@@ -48,7 +62,7 @@ final class Notif {
         Notification.Action close = new Notification.Action.Builder(
                 Icon.createWithResource(c, R.drawable.ic_stat), "Close all apps",
                 action(c, Receiver.CLOSE_ALL, PendingIntent.FLAG_IMMUTABLE)).build();
-        manager(c).notify(MAIN, new Notification.Builder(c, "main")
+        return new Notification.Builder(c, "main")
                 .setSmallIcon(R.drawable.ic_stat)
                 .setContentTitle(title)
                 .setContentText(ram)
@@ -58,7 +72,12 @@ final class Notif {
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .addAction(close)
-                .build());
+                .build();
+    }
+
+    /** The last result survives a restart. */
+    static void show(Context c, String text) {
+        manager(c).notify(MAIN, build(c, text));
     }
 
     /** A notification you can type the pairing code into without leaving Settings. */

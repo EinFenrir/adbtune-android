@@ -20,19 +20,25 @@ Your adbtune page as a phone app. No Termux, no Shizuku.
 6. Developer options > turn on **Disable adb authorization timeout**.
 
 ## Mobile data
-While on Wi-Fi, run `adb tcpip 5555` (for example from LADB). adbtune then connects to
-`127.0.0.1:5555` and works on mobile data with no Wi-Fi. Tap **Allow** on the phone the
-first time. After a reboot, run `adb tcpip 5555` again.
+While on Wi-Fi, run `adb tcpip 5555` (for example from LADB). That opens ADB on port 5555 of
+the phone itself, so adbtune connects to `127.0.0.1:5555` — the phone's own loopback, which
+works with or without Wi-Fi or mobile data. The phone's mobile-data IP is behind the carrier's
+NAT, so a PC cannot reach it; adbtune does not need the PC to. Tap **Allow** on the phone the
+first time. After a reboot, run `adb tcpip 5555` again. On Wi-Fi, adbtune still tries port
+5555 first, then falls back to Wireless debugging (TLS).
 
 ## PC access
 ☰ > Wi-Fi access > Turn on. Address is shown there. No password; turn it off when not used.
 
 ## Auto-close
-After 5 idle minutes adbtune closes its process so RAM drops back down. Android starts it
-again right away, so the notification (with free RAM), the Close all button and the PC page
-keep working. Change the time or pick Never under ☰ > Auto-close.
+After 5 idle minutes adbtune resets its process so RAM drops back down. It keeps a foreground
+service, so Android starts it again immediately and the notification (with free RAM), the
+Close all button, the web page and the PC login cookie keep working. Change the time or pick Never under ☰ > Auto-close.
 
 ## Notes
-- Close all spares the app on screen, the keyboard, launcher, protected apps and kept apps.
+- Close all spares the app on screen, the keyboard, launcher, dialer, SMS, accessibility
+  services and kept apps.
+- The notification shows the last result and current free RAM; Close all updates it and the
+  open web page automatically.
 - Kept apps and saved lists start empty.
 - `app/debug.keystore` signs the builds. Keep the repository private.

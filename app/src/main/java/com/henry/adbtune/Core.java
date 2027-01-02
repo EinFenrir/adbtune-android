@@ -40,6 +40,8 @@ public class Core {
         default Map<String, Long> lastUsed() { return new HashMap<>(); }
         /** The app Android last brought to the front, if it will tell us. */
         default Set<String> onScreen() { return new HashSet<>(); }
+        /** Keyboard, launcher, dialer, SMS and accessibility apps on this phone. */
+        default Set<String> protectedApps() { return new HashSet<>(); }
         /** Like apps(), but may skip the slow loading of app names. */
         default List<App> packages() { return apps(); }
         /** Milliseconds, including time the phone slept. */
@@ -66,6 +68,18 @@ public class Core {
     private final Object use = new Object();
     private long lastUse;
     private int working;
+    private volatile int ramVersion;
+    private volatile boolean ramClosing;
+
+    /** Goes up after RAM is closed, so open pages know to refresh the list. */
+    public int ramVersion() { return ramVersion; }
+
+    /** Cheap status for open pages: no ADB shell call. */
+    public JSONObject ramStatus() throws JSONException {
+        int[] mem = host.memory();
+        return new JSONObject().put("available", mem[0]).put("total", mem[1])
+                .put("version", ramVersion).put("closing", ramClosing);
+    }
 
     public Core(Host host, File dir) {
         this.host = host;
@@ -135,87 +149,41 @@ public class Core {
 
     private static final class Snap {
         final Set<String> keep = new HashSet<>();
-        final Set<String> foreground = new HashSet<>();
         final Set<String> active = new HashSet<>();
     }
 
-    private static void addComponent(Set<String> out, String value) {
-        value = value.trim();
-        if (value.isEmpty() || value.equals("null")) return;
-        int slash = value.indexOf('/');
-        String pkg = slash >= 0 ? value.substring(0, slash) : value;
-        if (isPkg(pkg)) out.add(pkg);
-    }
-
-    private static final Pattern COMPONENT = Pattern.compile("([A-Za-z][\\w.]*)/");
-
-    private static void addMatches(Set<String> out, String text) {
-        Matcher m = COMPONENT.matcher(text);
-        while (m.find()) out.add(m.group(1));
-    }
-
-    private static String[] splitSections(String out, int n) {
-        String[] res = new String[n];
-        int start = 0;
-        for (int i = 0; i < n; i++) {
-            if (i == n - 1) {
-                res[i] = out.substring(start);
-                break;
-            }
-            String marker = "\n@" + (i + 1) + "@\n";
-            int idx = out.indexOf(marker, start);
-            if (idx < 0) return null;
-            res[i] = out.substring(start, idx);
-            start = idx + marker.length();
+    private Set<String> protectedNow() {
+        Set<String> keep = new HashSet<>(CORE);
+        Set<String> local = host.protectedApps();
+        if (local != null) for (String p : local) {
+            if (p != null && isPkg(p.trim())) keep.add(p.trim());
         }
-        return res;
+        keep.addAll(host.onScreen());
+        return keep;
     }
 
     /**
-     * One shell call for protected apps, the app on screen and (optionally) active processes.
-     * Every ADB round trip is slow on low-end phones, so this stays one command.
+     * Protected apps, the app on screen and (optionally) the processes that are actually running.
+     * Protected apps and the foreground app come straight from Android; the only shell call is one ps.
      */
     private Snap snap(boolean active) {
-        String cmd = "settings list secure; echo; echo '@1@'; "
-                + "cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME; echo; echo '@2@'; "
-                + "dumpsys activity activities | grep ResumedActivity | head -n 1; echo; echo '@3@'"
-                + (active ? "; ps -A -o NAME" : "");
-        Result r = host.sh(cmd, 15);
-        // Without this list we could close the keyboard or launcher, so refuse.
-        if (r.code != 0) throw new IllegalStateException(r.out);
-        String[] sec = splitSections(r.out, active ? 4 : 3);
-        if (sec == null) throw new IllegalStateException("Could not read running apps.");
         Snap s = new Snap();
-        s.keep.addAll(CORE);
-        for (String line : sec[0].split("\n")) {
-            int eq = line.indexOf('=');
-            if (eq < 0) continue;
-            String key = line.substring(0, eq).trim(), value = line.substring(eq + 1).trim();
-            if (key.equals("default_input_method") || key.equals("dialer_default_application")
-                    || key.equals("sms_default_application")) {
-                addComponent(s.keep, value);
-            } else if (key.equals("enabled_accessibility_services")) {
-                for (String part : value.split(":")) addComponent(s.keep, part);
+        s.keep.addAll(protectedNow());
+        if (active) {
+            Result r = host.sh("ps -A -o NAME", 10);
+            if (r.code != 0) throw new IllegalStateException(r.out);
+            for (String line : r.out.split("\n")) {
+                String name = line.trim();
+                int colon = name.indexOf(':');
+                if (colon >= 0) name = name.substring(0, colon);
+                if (name.indexOf('.') > 0 && isPkg(name)) s.active.add(name);
             }
-        }
-        // launcher: "priority=0 package/.Activity" or a bare package name
-        for (String line : sec[1].split("\n")) addComponent(s.keep, line);
-        addMatches(s.keep, sec[1]);
-        // app on screen: "topResumedActivity=ActivityRecord{... u0 package/.Activity}"
-        for (String line : sec[2].split("\n")) addComponent(s.foreground, line);
-        addMatches(s.foreground, sec[2]);
-        s.keep.addAll(s.foreground);
-        if (active) for (String line : sec[3].split("\n")) {
-            String name = line.trim();
-            int colon = name.indexOf(':');
-            if (colon >= 0) name = name.substring(0, colon);
-            if (name.indexOf('.') > 0 && isPkg(name)) s.active.add(name);
         }
         return s;
     }
 
     private Set<String> protectedApps() {
-        return snap(false).keep;
+        return protectedNow();
     }
 
     private List<App> running(Set<String> active, Set<String> keep, List<App> apps) {
@@ -491,7 +459,6 @@ public class Core {
         Set<String> kept = kept();
         Set<String> keep = new HashSet<>(s.keep);
         keep.addAll(kept);
-        keep.addAll(host.onScreen());
         List<App> apps = host.apps();
         Map<String, String> names = new HashMap<>();
         for (App a : apps) names.put(a.pkg, a.name);
@@ -500,7 +467,8 @@ public class Core {
         for (String p : kept) keptOut.put(new JSONObject().put("pkg", p).put("name", names.getOrDefault(p, p)));
         int[] mem = host.memory();
         return new JSONObject().put("available", mem[0]).put("total", mem[1]).put("battery", host.battery())
-                .put("running", running).put("kept", keptOut).put("lists", listNames());
+                .put("running", running).put("kept", keptOut).put("lists", listNames())
+                .put("version", ramVersion).put("closing", ramClosing);
     }
 
     private static List<String> pkgList(JSONArray items) {
@@ -522,7 +490,7 @@ public class Core {
     static String closeScript(List<String> pkgs) {
         return "for p in " + String.join(" ", pkgs) + "; do s=; "
                 + "for i in $(pidof $p 2>/dev/null); do read -r a 2>/dev/null </proc/$i/oom_score_adj"
-                + " && [ \"$a\" -lt 200 ] && s=1; done; "
+                + " && [ -n \"$a\" ] && [ \"$a\" -lt 200 ] && s=1; done; "
                 + "if [ \"$s\" ]; then echo spared $p; "
                 + "elif cmd activity force-stop $p >/dev/null 2>&1; then echo closed $p; "
                 + "else echo failed $p; fi; done";
@@ -530,7 +498,16 @@ public class Core {
 
     /** items == null closes everything that is running. */
     public Result close(List<String> items) {
-        long start = host.clock();
+        ramClosing = true;
+        try {
+            return closeNow(items);
+        } finally {
+            ramClosing = false;
+            ramVersion++;
+        }
+    }
+
+    private Result closeNow(List<String> items) {
         Snap s;
         try {
             s = snap(true);
@@ -539,16 +516,13 @@ public class Core {
         }
         Set<String> keep = new HashSet<>(s.keep);
         keep.addAll(kept());
-        keep.addAll(host.onScreen());
-        boolean all = items == null;
-        if (all) {
+        if (items == null) {
             items = new ArrayList<>();
             for (App a : running(s.active, keep, host.packages())) items.add(a.pkg);
         }
         List<String> closable = new ArrayList<>();
         for (String p : items) if (isPkg(p) && !keep.contains(p)) closable.add(p);
-        int left = items.size() - closable.size();
-        if (closable.isEmpty()) return ok("Nothing to close." + (left > 0 ? "\nLeft open: " + left : ""));
+        if (closable.isEmpty()) return ok("Nothing to close.");
 
         int before = host.memory()[0], closed = 0;
         List<String> failed = new ArrayList<>();
@@ -559,8 +533,7 @@ public class Core {
                 String[] w = line.trim().split(" ");
                 if (w.length != 2 || !unanswered.remove(w[1])) continue;
                 if (w[0].equals("closed")) closed++;
-                else if (w[0].equals("spared")) left++;
-                else failed.add(w[1]);
+                else if (!w[0].equals("spared")) failed.add(w[1]);
             }
             if (!unanswered.isEmpty()) {   // the connection dropped, so the rest was not tried
                 failed.addAll(unanswered);
@@ -568,19 +541,17 @@ public class Core {
                 break;
             }
         }
-        if (closed == 0 && failed.isEmpty())
-            return ok("Nothing to close." + (left > 0 ? "\nLeft open: " + left : ""));
+        if (closed == 0 && failed.isEmpty()) return ok("Nothing to close.");
         try {
             Thread.sleep(600);   // give Android a moment to take the memory back
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
         int after = host.memory()[0];
-        long seconds = Math.max(1, Math.round((host.clock() - start) / 1000.0));
-        // The first line goes in a toast, so keep it short.
-        String msg = "Freed " + Math.max(0, after - before) + " MB · closed " + closed + (closed == 1 ? " app" : " apps")
-                + "\nFree RAM " + before + " → " + after + " MB · " + seconds + " s"
-                + (left > 0 ? " · left open " + left : "");
+        // The first line goes in the toast and notification title, so keep it short.
+        String msg = closed > 0
+                ? "Freed " + Math.max(0, after - before) + " MB · closed " + closed + (closed == 1 ? " app" : " apps")
+                : "Could not close apps";
         if (!failed.isEmpty())
             msg += "\nFailed: " + String.join(", ", failed.subList(0, Math.min(5, failed.size())))
                     + (failed.size() > 5 ? " and " + (failed.size() - 5) + " more" : "");
@@ -599,12 +570,14 @@ public class Core {
                     all.addAll(pkgList(data.optJSONArray("pkgs")));
                     writeLines(keptFile(), all);
                     int added = all.size() - before;
+                    ramVersion++;
                     return ok(added > 0 ? "Kept " + added + " app(s)." : "Already kept.");
                 }
                 case "ram_unkeep": {
                     Set<String> all = kept();
                     all.remove(pkg);
                     writeLines(keptFile(), all);
+                    ramVersion++;
                     return ok("Removed from kept apps.");
                 }
                 case "ram_list_save": {
@@ -612,11 +585,13 @@ public class Core {
                     List<String> pkgs = pkgList(data.optJSONArray("pkgs"));
                     if (pkgs.isEmpty()) return fail("Pick at least one app first.");
                     writeLines(listFile(name), pkgs);
+                    ramVersion++;
                     return ok("Saved '" + name + "' with " + pkgs.size() + " app(s).");
                 }
                 case "ram_list_delete":
                     if (!LIST_NAME.matcher(name).matches() || !listFile(name).delete())
                         return fail("That list does not exist.");
+                    ramVersion++;
                     return ok("Deleted '" + name + "'.");
                 default:
                     return fail("Unknown action.");

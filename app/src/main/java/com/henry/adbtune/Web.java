@@ -116,6 +116,7 @@ public class Web {
             JSONObject reply = new JSONObject();
             try {
                 if (method.equals("GET") && target.equals("/api/screen")) reply = core.screenState();
+                else if (method.equals("GET") && target.equals("/api/status")) reply = core.ramStatus();
                 else if (method.equals("GET") && target.equals("/api/apps")) reply.put("apps", core.listApps());
                 else if (method.equals("GET") && target.startsWith("/api/game?pkg="))
                     reply = core.gameInfo(URLDecoder.decode(target.substring("/api/game?pkg=".length()), "UTF-8"));

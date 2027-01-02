@@ -222,7 +222,6 @@ details.adv>summary::before{content:"▸\FE0E";border:0;background:none}details.
       <div class="bar"><div id="ramFill"></div></div>
       <div class="muted small" id="battLine" style="margin-top:8px"></div>
 
-      <div class="msg" id="ramResult" hidden></div>
       <div class="label">Running apps <span id="ramCount" class="muted" style="text-transform:none;letter-spacing:0"></span></div>
       <div id="ramList" class="appList ramList"><div class="muted empty">Reading running apps…</div></div>
       <div class="actions">
@@ -293,6 +292,7 @@ let sort = localStorage.getItem('adbtune.sort') || 'name';
 let busy = false, refreshing = false, apps = [], current = null, toastTimer = 0;
 let perfLoading = false, dlgBusy = false, appReq = 0;
 let ram = null, ramSelected = new Set(), ramBusy = false, ramLoaded = false;
+let ramStatusClosing = false, ramVersion = -1, statusBusy = false, statusFailed = false;
 for (const id of ['resCard', 'appsCard', 'ramCard']) {
   const el = $(id);
   try {
@@ -312,8 +312,19 @@ async function api(path, body) {
     cache: 'no-store',
     body: body ? JSON.stringify(body) : undefined
   });
+  if (r.status === 403) {
+    let retried = false;
+    try {
+      retried = sessionStorage.getItem('adbtune.retry') === '1';
+      sessionStorage.setItem('adbtune.retry', '1');
+    } catch (e) {}
+    if (!retried) { location.reload(); return new Promise(() => {}); }
+    throw new Error('Not allowed');
+  }
   if (!r.ok) throw new Error('Request failed (' + r.status + ')');
-  return r.json();
+  const data = await r.json();
+  try { sessionStorage.removeItem('adbtune.retry'); } catch (e) {}
+  return data;
 }
 function showToast(text, ok) {
   const t = $('toast');
@@ -654,20 +665,21 @@ $('dlg').addEventListener('close', () => { appReq++; });
 function ramButtons() {
   const n = ramSelected.size;
   const running = ram ? ram.running.length : 0;
-  $('ramCloseSel').disabled = ramBusy || !n;
+  const blocked = ramBusy || ramStatusClosing;
+  $('ramCloseSel').disabled = blocked || !n;
   $('ramCloseSel').textContent = n ? 'Close selected (' + n + ')' : 'Close selected';
-  $('ramKeepSel').disabled = ramBusy || !n;
+  $('ramKeepSel').disabled = blocked || !n;
   $('ramKeepSel').textContent = n ? 'Keep selected (' + n + ')' : 'Keep selected';
-  $('ramSaveSel').disabled = ramBusy || !n;
-  $('ramCloseAll').disabled = ramBusy || !running;
-  $('ramRefresh').disabled = ramBusy;
-  $('ramRefresh').textContent = ramBusy ? 'Working…' : 'Refresh';
+  $('ramSaveSel').disabled = blocked || !n;
+  $('ramCloseAll').disabled = blocked || !running;
+  $('ramRefresh').disabled = blocked;
+  $('ramRefresh').textContent = blocked ? 'Working…' : 'Refresh';
 }
 function renderRam() {
   if (!ram) return;
   const avail = ram.available || 0, total = ram.total || 0;
   const used = Math.max(0, total - avail);
-  $('ramPill').textContent = total ? avail + ' MB free' : 'RAM unknown';
+  $('ramPill').textContent = ramStatusClosing ? 'Closing…' : (total ? avail + ' MB free' : 'RAM unknown');
   $('ramBig').textContent = total ? avail + ' MB available' : 'Unavailable';
   $('ramSub').textContent = total
     ? 'of ' + total + ' MB · ' + used + ' MB in use (' + Math.round(used / total * 100) + '%)'
@@ -803,6 +815,8 @@ async function loadRam() {
     if (d.error) throw new Error(d.error);
     ram = d;
     ramLoaded = true;
+    ramVersion = d.version != null ? d.version : ramVersion;
+    ramStatusClosing = !!d.closing;
     const run = new Set((d.running || []).map(a => a.pkg));
     for (const p of [...ramSelected]) if (!run.has(p)) ramSelected.delete(p);
     renderRam();
@@ -825,22 +839,22 @@ async function loadRam() {
   }
 }
 async function ramAction(action, extra) {
-  if (ramBusy) return;
+  if (ramBusy || ramStatusClosing) return;
   ramBusy = true;
   ramButtons();
-  $('ramResult').hidden = true;
   $('ramPill').textContent = action === 'ram_close' ? 'Closing…' : 'Working…';
+  let text, ok;
   try {
     const r = await api('/api/act', Object.assign({ action: action }, extra || {}));
-    const text = r.ok ? (r.output || 'Done.') : ('Failed: ' + (r.output || 'unknown error'));
-    showToast(text, r.ok);
-    if (action === 'ram_close') { $('ramResult').textContent = text; $('ramResult').hidden = false; }
+    text = r.ok ? (r.output || 'Done.') : ('Failed: ' + (r.output || 'unknown error'));
+    ok = r.ok;
   } catch (e) {
-    showToast(e.message, false);
-  } finally {
-    ramBusy = false;
+    text = e.message;
+    ok = false;
   }
+  ramBusy = false;
   await loadRam();
+  showToast(text, ok);
 }
 $('ramRefresh').onclick = () => loadRam();
 $('ramCloseSel').onclick = () => {
@@ -937,20 +951,48 @@ function scheduleScreen() {
     scheduleScreen();
   }, state && state.left > 0 ? 1000 : 10000);
 }
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) { refresh(); scheduleScreen(); }
-});
-setInterval(async () => {
-  if (document.hidden || !ram || ramBusy) return;
+function updateMemory(m) {
+  if (!ram) return;
+  ram.available = m.available;
+  ram.total = m.total;
+  const used = Math.max(0, m.total - m.available);
+  $('ramPill').textContent = ramStatusClosing ? 'Closing…' : (m.total ? m.available + ' MB free' : 'RAM unknown');
+  $('ramBig').textContent = m.total ? m.available + ' MB available' : 'Unavailable';
+  $('ramSub').textContent = m.total
+    ? 'of ' + m.total + ' MB · ' + used + ' MB in use (' + Math.round(used / m.total * 100) + '%)'
+    : '';
+  $('ramFill').style.width = m.total ? Math.max(2, Math.min(100, m.available / m.total * 100)) + '%' : '0%';
+}
+async function pollStatus() {
+  if (document.hidden || statusBusy) return;
+  statusBusy = true;
   try {
-    const m = await api('/api/mem');
-    ram.available = m.available;
-    $('ramPill').textContent = m.available + ' MB free';
-    $('ramBig').textContent = m.available + ' MB available';
-    $('ramSub').textContent = 'of ' + m.total + ' MB · ' + (m.total - m.available) + ' MB in use';
-    $('ramFill').style.width = (m.available / m.total * 100) + '%';
-  } catch (e) {}
-}, 3000);
+    const s = await api('/api/status');
+    const reconnected = statusFailed;
+    statusFailed = false;
+    ramStatusClosing = !!s.closing;
+    if (!ramLoaded || reconnected) {
+      if (!ramBusy) await loadRam();
+    } else if (s.closing) {
+      $('ramPill').textContent = 'Closing…';
+      ramButtons();
+    } else if (s.version !== ramVersion) {
+      if (!ramBusy) await loadRam();
+    } else {
+      updateMemory(s);
+      ramButtons();
+    }
+  } catch (e) {
+    statusFailed = true;
+    if (ram) $('ramPill').textContent = 'Not connected';
+  } finally {
+    statusBusy = false;
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { refresh(); scheduleScreen(); pollStatus(); }
+});
+setInterval(pollStatus, 2000);
 refresh();
 loadApps();
 loadRam();

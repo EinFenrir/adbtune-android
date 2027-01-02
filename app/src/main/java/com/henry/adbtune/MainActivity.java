@@ -82,6 +82,10 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         if (current == this) current = null;
+        if (web != null) {
+            web.destroy();
+            web = null;
+        }
         super.onDestroy();
     }
 
@@ -104,6 +108,7 @@ public class MainActivity extends Activity {
         super.onResume();
         App.it.core.touch();
         Notif.show(this, null);
+        Keep.start(this);
         App.it.connect();
         if (App.it.web == null) load();
     }

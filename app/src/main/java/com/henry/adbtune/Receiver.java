@@ -17,6 +17,7 @@ public class Receiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
         App app = App.it;
+        Keep.start(app);
         String action = String.valueOf(intent.getAction());
         switch (action) {
             case CLOSE_ALL: {

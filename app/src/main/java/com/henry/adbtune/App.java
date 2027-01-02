@@ -1,10 +1,13 @@
 package com.henry.adbtune;
 
+import android.app.AlarmManager;
 import android.app.AppOpsManager;
 import android.app.Application;
+import android.app.PendingIntent;
+import android.app.admin.DevicePolicyManager;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
-import android.content.Context;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
@@ -17,6 +20,11 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.Settings;
+import android.provider.Telephony;
+import android.telecom.TelecomManager;
+import android.view.inputmethod.InputMethodInfo;
+import android.view.inputmethod.InputMethodManager;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -83,17 +91,25 @@ public class App extends Application implements Core.Host {
      */
     private void closeSelf() {
         if (MainActivity.current != null) MainActivity.current.finishAndRemoveTask();
-        android.app.PendingIntent again = android.app.PendingIntent.getBroadcast(this, 99,
+        PendingIntent again = PendingIntent.getBroadcast(this, 99,
                 new Intent(this, Receiver.class).setAction(Receiver.REPOST),
-                android.app.PendingIntent.FLAG_UPDATE_CURRENT | android.app.PendingIntent.FLAG_IMMUTABLE);
-        getSystemService(android.app.AlarmManager.class).setAndAllowWhileIdle(
-                android.app.AlarmManager.RTC, System.currentTimeMillis() + 2000, again);
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        AlarmManager am = getSystemService(AlarmManager.class);
+        long when = System.currentTimeMillis() + 2000;
+        try {
+            if (Build.VERSION.SDK_INT >= 31 && !am.canScheduleExactAlarms())
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, again);
+            else am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, again);
+        } catch (SecurityException e) {
+            am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, when, again);
+        }
+        // The sticky foreground service brings the process straight back.
         android.os.Process.killProcess(android.os.Process.myPid());
     }
 
     SharedPreferences prefs() { return getSharedPreferences("app", MODE_PRIVATE); }
 
-    String token() {
+    synchronized String token() {
         String t = prefs().getString("token", null);
         if (t == null) {
             byte[] b = new byte[24];
@@ -101,7 +117,8 @@ public class App extends Application implements Core.Host {
             StringBuilder s = new StringBuilder();
             for (byte x : b) s.append(String.format("%02x", x));
             t = s.toString();
-            prefs().edit().putString("token", t).apply();
+            // commit, not apply: the process can be reset a moment later.
+            prefs().edit().putString("token", t).commit();
         }
         return t;
     }
@@ -176,8 +193,8 @@ public class App extends Application implements Core.Host {
         Set<String> out = new HashSet<>();
         long now = System.currentTimeMillis();
         try {
-            // The app in front was resumed recently; a short window keeps this query cheap.
-            UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 30L * 60000, now);
+            // A full day covers apps left open on screen for a long time.
+            UsageEvents events = getSystemService(UsageStatsManager.class).queryEvents(now - 24L * 3600000, now);
             UsageEvents.Event event = new UsageEvents.Event();
             String last = null;
             while (events != null && events.getNextEvent(event))
@@ -185,6 +202,59 @@ public class App extends Application implements Core.Host {
             if (last != null) out.add(last);
         } catch (RuntimeException ignored) {
         }
+        return out;
+    }
+
+    private static void addComponent(Set<String> out, String value) {
+        if (value == null) return;
+        value = value.trim();
+        int slash = value.indexOf('/');
+        if (slash >= 0) value = value.substring(0, slash);
+        if (Core.isPkg(value)) out.add(value);
+    }
+
+    private static void addComponents(Set<String> out, String value) {
+        if (value == null) return;
+        for (String part : value.split(":")) addComponent(out, part);
+    }
+
+    @Override
+    public Set<String> protectedApps() {
+        Set<String> out = new HashSet<>();
+        PackageManager pm = getPackageManager();
+        Intent home = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME);
+        for (ResolveInfo r : pm.queryIntentActivities(home, 0))
+            if (r.activityInfo != null) out.add(r.activityInfo.packageName);
+        try {
+            InputMethodManager imm = getSystemService(InputMethodManager.class);
+            if (imm != null)
+                for (InputMethodInfo ime : imm.getEnabledInputMethodList()) out.add(ime.getPackageName());
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            TelecomManager tm = getSystemService(TelecomManager.class);
+            if (tm != null) out.add(tm.getDefaultDialerPackage());
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            out.add(Telephony.Sms.getDefaultSmsPackage(this));
+        } catch (RuntimeException ignored) {
+        }
+        try {
+            DevicePolicyManager dpm = getSystemService(DevicePolicyManager.class);
+            if (dpm != null)
+                for (ComponentName cn : dpm.getActiveAdmins())
+                    if (cn != null) out.add(cn.getPackageName());
+        } catch (RuntimeException ignored) {
+        }
+        android.content.ContentResolver cr = getContentResolver();
+        addComponents(out, Settings.Secure.getString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES));
+        addComponents(out, Settings.Secure.getString(cr, "enabled_notification_listeners"));
+        addComponent(out, Settings.Secure.getString(cr, Settings.Secure.DEFAULT_INPUT_METHOD));
+        addComponent(out, Settings.Secure.getString(cr, "dialer_default_application"));
+        addComponent(out, Settings.Secure.getString(cr, "sms_default_application"));
+        out.remove(null);
+        out.add(getPackageName());
         return out;
     }
 

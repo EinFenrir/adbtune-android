@@ -10,6 +10,7 @@ public class Listener extends NotificationListenerService {
     @Override
     public void onListenerConnected() {
         Notif.show(this, null);
+        Keep.start(this);
         App.it.connect();
     }
 }
